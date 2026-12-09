@@ -1,0 +1,144 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.fineract.infrastructure.core.service.migration.aggregation;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import liquibase.Scope;
+import liquibase.command.CommandScope;
+import liquibase.command.core.GenerateChangelogCommandStep;
+import liquibase.command.core.helpers.DbUrlConnectionArgumentsCommandStep;
+import liquibase.command.core.helpers.PreCompareCommandStep;
+import liquibase.database.Database;
+import liquibase.database.DatabaseFactory;
+import liquibase.database.jvm.JdbcConnection;
+import liquibase.exception.LiquibaseException;
+import org.apache.fineract.infrastructure.core.service.migration.ExtendedSpringLiquibase;
+import org.apache.fineract.infrastructure.core.service.migration.ExtendedSpringLiquibaseBuilder;
+import org.apache.fineract.infrastructure.core.service.migration.TenantDatabaseUpgradeService;
+import org.springframework.boot.liquibase.autoconfigure.LiquibaseProperties;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+
+/**
+ * Builds a fresh tenant database through {@code db.changelog-master.xml}, the same way
+ * {@link TenantDatabaseUpgradeService} does on a first start, and runs Liquibase {@code generateChangelog} on it: once
+ * for the schema (DDL) and once for the data (DML).
+ * <p>
+ * The output is the raw Liquibase output. Post-processing (ids, author, {@code dbms}, preconditions,
+ * {@code logicalFilePath}, foreign keys) is done in a later step.
+ * <p>
+ * Arguments: {@code <postgresql|mysql> <jdbc url> <username> <output dir>}. The password is read from the
+ * {@code AGGREGATION_DB_PASSWORD} environment variable. The database must be empty.
+ */
+public final class AggregatedChangelogGenerator {
+
+    static final String MASTER_CHANGELOG = "classpath:/db/changelog/db.changelog-master.xml";
+    static final String PASSWORD_ENV = "AGGREGATION_DB_PASSWORD";
+    static final String DDL_DIFF_TYPES = "tables,columns,indexes,foreignkeys,primarykeys,uniqueconstraints,sequences,views";
+    static final String DML_DIFF_TYPES = "data";
+    static final String AUTHOR = "fineract";
+
+    // Same default as fineract.tenant.config.rounding-mode in application.properties
+    static final Map<String, String> TENANT_CHANGELOG_PARAMETERS = Map.of("fineract.tenant.rounding-mode", "6");
+
+    private AggregatedChangelogGenerator() {}
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 4) {
+            throw new IllegalArgumentException("Usage: AggregatedChangelogGenerator <postgresql|mysql> <jdbc url> <username> <output dir>");
+        }
+        String dbType = args[0].toLowerCase(Locale.ROOT);
+        if (!List.of("postgresql", "mysql").contains(dbType)) {
+            throw new IllegalArgumentException("Database type must be postgresql or mysql, not " + args[0]);
+        }
+        String url = args[1];
+        String username = args[2];
+        String password = System.getenv().getOrDefault(PASSWORD_ENV, "");
+        Path outputDir = Path.of(args[3]).resolve(dbType).resolve("tenant");
+        Files.createDirectories(outputDir);
+
+        System.setProperty("liquibase.analytics.enabled", "false");
+        try (Connection connection = DriverManager.getConnection(url, username, password)) {
+            checkEmpty(connection);
+            buildTenantDatabase(connection, dbType);
+            generateChangelog(connection, outputDir.resolve("ddl.xml"), DDL_DIFF_TYPES);
+            generateChangelog(connection, outputDir.resolve("dml.xml"), DML_DIFF_TYPES);
+        }
+    }
+
+    /**
+     * Runs the master changelog twice, like the first start of a tenant: the {@code initial_switch} run, then the
+     * normal run.
+     */
+    static void buildTenantDatabase(Connection connection, String dbType) throws LiquibaseException {
+        String[] initialSwitchRun = { TenantDatabaseUpgradeService.TENANT_DB_CONTEXT, TenantDatabaseUpgradeService.CUSTOM_CHANGELOG_CONTEXT,
+                TenantDatabaseUpgradeService.INITIAL_SWITCH_CONTEXT, dbType };
+        String[] normalRun = { TenantDatabaseUpgradeService.TENANT_DB_CONTEXT, TenantDatabaseUpgradeService.CUSTOM_CHANGELOG_CONTEXT,
+                dbType };
+        update(connection, TENANT_CHANGELOG_PARAMETERS, initialSwitchRun);
+        update(connection, TENANT_CHANGELOG_PARAMETERS, normalRun);
+    }
+
+    private static void update(Connection connection, Map<String, String> parameters, String... contexts) throws LiquibaseException {
+        LiquibaseProperties properties = new LiquibaseProperties();
+        properties.setChangeLog(MASTER_CHANGELOG);
+        properties.setParameters(new LinkedHashMap<>(parameters));
+        ExtendedSpringLiquibase liquibase = new ExtendedSpringLiquibaseBuilder(properties)
+                .withDataSource(new SingleConnectionDataSource(connection, true)).withResourceLoader(new DefaultResourceLoader())
+                .withContexts(contexts).build();
+        liquibase.afterPropertiesSet();
+    }
+
+    /**
+     * Runs {@code generateChangelog}. No {@code excludeObjects} is set: Liquibase leaves out its own tables anyway, and
+     * with {@code excludeObjects} set Liquibase 4.33 selects the data columns in double quotes, which MySQL reads as
+     * string literals.
+     */
+    static void generateChangelog(Connection connection, Path changelogFile, String diffTypes) throws Exception {
+        Database database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
+        Scope.child(Map.of(),
+                () -> new CommandScope(GenerateChangelogCommandStep.COMMAND_NAME)
+                        .addArgumentValue(DbUrlConnectionArgumentsCommandStep.DATABASE_ARG, database)
+                        .addArgumentValue(GenerateChangelogCommandStep.CHANGELOG_FILE_ARG, changelogFile.toString())
+                        .addArgumentValue(GenerateChangelogCommandStep.AUTHOR_ARG, AUTHOR)
+                        .addArgumentValue(GenerateChangelogCommandStep.OVERWRITE_OUTPUT_FILE_ARG, Boolean.TRUE)
+                        .addArgumentValue(PreCompareCommandStep.DIFF_TYPES_ARG, diffTypes).execute());
+    }
+
+    /**
+     * The source database must be built from nothing, so the generated files hold exactly what the changelogs create.
+     */
+    static void checkEmpty(Connection connection) throws SQLException {
+        try (ResultSet tables = connection.getMetaData().getTables(connection.getCatalog(), connection.getSchema(), "%",
+                new String[] { "TABLE" })) {
+            if (tables.next()) {
+                throw new IllegalStateException("The source database must be empty, but it has table " + tables.getString("TABLE_NAME"));
+            }
+        }
+    }
+}

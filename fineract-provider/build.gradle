@@ -401,6 +401,38 @@ tasks.register('migrateDatabase') {
     }
 }
 
+// Aggregated changelogs (FSIP-13): the generator is kept in its own source set so it is not part of the application jar.
+sourceSets {
+    changelogAggregation {
+        compileClasspath += sourceSets.main.output + configurations.compileClasspath
+        runtimeClasspath += sourceSets.main.output + configurations.runtimeClasspath + configurations.driver
+    }
+}
+
+tasks.register('generateAggregatedChangelogs', JavaExec) {
+    group = 'liquibase'
+    description = 'Builds a fresh tenant database through db.changelog-master.xml and generates the aggregated DDL and DML from it. ' +
+            'Properties: aggregationDbType (postgresql or mysql), aggregationJdbcUrl, aggregationUsername, aggregationPassword. ' +
+            'The database must exist and be empty.'
+
+    def dbType = (project.findProperty('aggregationDbType') ?: 'postgresql').toString()
+    def defaultUrl = dbType == 'mysql' ? 'jdbc:mysql://localhost:3306/fineract_aggregation' : 'jdbc:postgresql://localhost:5432/fineract_aggregation'
+    def defaultUsername = dbType == 'mysql' ? project.ext.mysqlUser : project.ext.pgUser
+    def defaultPassword = dbType == 'mysql' ? project.ext.mysqlPassword : project.ext.pgPassword
+
+    classpath = sourceSets.changelogAggregation.runtimeClasspath
+    mainClass = 'org.apache.fineract.infrastructure.core.service.migration.aggregation.AggregatedChangelogGenerator'
+    args = [
+        dbType,
+        (project.findProperty('aggregationJdbcUrl') ?: defaultUrl).toString(),
+        (project.findProperty('aggregationUsername') ?: defaultUsername).toString(),
+        layout.buildDirectory.dir('aggregated-changelogs').get().asFile.path
+    ]
+    environment 'AGGREGATION_DB_PASSWORD', (project.findProperty('aggregationPassword') ?: defaultPassword).toString()
+    systemProperty 'user.timezone', 'UTC'
+    outputs.upToDateWhen { false }
+}
+
 cucumber {
     tags = 'not @ignore'
     main = 'io.cucumber.core.cli.Main'
