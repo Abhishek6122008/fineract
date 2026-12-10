@@ -37,23 +37,28 @@ import liquibase.database.Database;
 import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.exception.LiquibaseException;
+import org.apache.fineract.infrastructure.core.config.FineractProperties;
+import org.apache.fineract.infrastructure.core.service.database.DatabasePasswordEncryptor;
 import org.apache.fineract.infrastructure.core.service.migration.ExtendedSpringLiquibase;
 import org.apache.fineract.infrastructure.core.service.migration.ExtendedSpringLiquibaseBuilder;
 import org.apache.fineract.infrastructure.core.service.migration.TenantDatabaseUpgradeService;
+import org.apache.fineract.infrastructure.core.service.migration.TenantPasswordEncryptionTask;
+import org.apache.fineract.infrastructure.core.service.migration.TenantReadOnlyPasswordEncryptionTask;
 import org.springframework.boot.liquibase.autoconfigure.LiquibaseProperties;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 
 /**
- * Builds a fresh tenant database through {@code db.changelog-master.xml}, the same way
- * {@link TenantDatabaseUpgradeService} does on a first start, and runs Liquibase {@code generateChangelog} on it: once
- * for the schema (DDL) and once for the data (DML).
+ * Builds a fresh tenant store and a fresh tenant database through {@code db.changelog-master.xml}, the same way
+ * {@link TenantDatabaseUpgradeService} does on a first start, and runs Liquibase {@code generateChangelog} on each:
+ * once for the schema (DDL) and once for the data (DML).
  * <p>
  * The output is the raw Liquibase output. Post-processing (ids, author, {@code dbms}, preconditions,
  * {@code logicalFilePath}, foreign keys) is done in a later step.
  * <p>
- * Arguments: {@code <postgresql|mysql> <jdbc url> <username> <output dir>}. The password is read from the
- * {@code AGGREGATION_DB_PASSWORD} environment variable. The database must be empty.
+ * Arguments: {@code <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir>}. The password
+ * is read from the {@code AGGREGATION_DB_PASSWORD} environment variable. Both databases must be empty.
  */
 public final class AggregatedChangelogGenerator {
 
@@ -66,28 +71,92 @@ public final class AggregatedChangelogGenerator {
     // Same default as fineract.tenant.config.rounding-mode in application.properties
     static final Map<String, String> TENANT_CHANGELOG_PARAMETERS = Map.of("fineract.tenant.rounding-mode", "6");
 
+    /**
+     * The tenant store changelogs read the default tenant's connection details from these parameters (see
+     * {@code spring.liquibase.parameters.*} in application.properties). The values are the application.properties
+     * defaults. The rows that hold them are not meant to end up in the aggregated files as they are: they depend on
+     * runtime properties and the encryption key, so they are kept in a hand-written parameterized changelog instead.
+     */
+    static final Map<String, String> TENANT_STORE_CHANGELOG_PARAMETERS = Map.ofEntries(Map.entry("fineract.tenant.identifier", "default"),
+            Map.entry("fineract.tenant.description", "Default Demo Tenant"), Map.entry("fineract.tenant.timezone", "Asia/Kolkata"),
+            Map.entry("fineract.tenant.schema-name", "fineract_default"), Map.entry("fineract.tenant.host", "localhost"),
+            Map.entry("fineract.tenant.port", "5432"), Map.entry("fineract.tenant.username", "root"),
+            Map.entry("fineract.tenant.password", "postgres"), Map.entry("fineract.tenant.parameters", ""),
+            Map.entry("fineract.tenant.read-only-host", ""), Map.entry("fineract.tenant.read-only-port", ""),
+            Map.entry("fineract.tenant.read-only-username", ""), Map.entry("fineract.tenant.read-only-password", ""),
+            Map.entry("fineract.tenant.read-only-parameters", ""), Map.entry("fineract.tenant.read-only-name", ""));
+
+    // Same default as fineract.tenant.master-password in application.properties
+    static final String MASTER_PASSWORD = "fineract";
+
     private AggregatedChangelogGenerator() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) {
-            throw new IllegalArgumentException("Usage: AggregatedChangelogGenerator <postgresql|mysql> <jdbc url> <username> <output dir>");
+        if (args.length != 5) {
+            throw new IllegalArgumentException(
+                    "Usage: AggregatedChangelogGenerator <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir>");
         }
         String dbType = args[0].toLowerCase(Locale.ROOT);
         if (!List.of("postgresql", "mysql").contains(dbType)) {
             throw new IllegalArgumentException("Database type must be postgresql or mysql, not " + args[0]);
         }
-        String url = args[1];
-        String username = args[2];
+        String tenantStoreUrl = args[1];
+        String tenantUrl = args[2];
+        String username = args[3];
         String password = System.getenv().getOrDefault(PASSWORD_ENV, "");
-        Path outputDir = Path.of(args[3]).resolve(dbType).resolve("tenant");
-        Files.createDirectories(outputDir);
+        Path outputDir = Path.of(args[4]).resolve(dbType);
 
         System.setProperty("liquibase.analytics.enabled", "false");
-        try (Connection connection = DriverManager.getConnection(url, username, password)) {
-            checkEmpty(connection);
-            buildTenantDatabase(connection, dbType);
-            generateChangelog(connection, outputDir.resolve("ddl.xml"), DDL_DIFF_TYPES);
-            generateChangelog(connection, outputDir.resolve("dml.xml"), DML_DIFF_TYPES);
+        try (Connection tenantStore = DriverManager.getConnection(tenantStoreUrl, username, password);
+                Connection tenant = DriverManager.getConnection(tenantUrl, username, password)) {
+            checkEmpty(tenantStore);
+            checkEmpty(tenant);
+            buildTenantStore(tenantStore, dbType);
+            generateDdlAndDml(tenantStore, outputDir.resolve("tenant-store"));
+            buildTenantDatabase(tenant, dbType);
+            generateDdlAndDml(tenant, outputDir.resolve("tenant"));
+        }
+    }
+
+    private static void generateDdlAndDml(Connection connection, Path outputDir) throws Exception {
+        Files.createDirectories(outputDir);
+        generateChangelog(connection, outputDir.resolve("ddl.xml"), DDL_DIFF_TYPES);
+        generateChangelog(connection, outputDir.resolve("dml.xml"), DML_DIFF_TYPES);
+    }
+
+    /**
+     * Runs the master changelog twice, like the first start of the tenant store: the {@code initial_switch} run, then
+     * the normal run. The tenant store changelogs run the real password encryption {@code customChange} tasks, so they
+     * get a {@link DatabasePasswordEncryptor} first.
+     */
+    static void buildTenantStore(Connection connection, String dbType) throws LiquibaseException {
+        initPasswordEncryptionTasks();
+        String[] initialSwitchRun = { TenantDatabaseUpgradeService.TENANT_STORE_DB_CONTEXT,
+                TenantDatabaseUpgradeService.INITIAL_SWITCH_CONTEXT, dbType };
+        String[] normalRun = { TenantDatabaseUpgradeService.TENANT_STORE_DB_CONTEXT, dbType };
+        update(connection, TENANT_STORE_CHANGELOG_PARAMETERS, initialSwitchRun);
+        update(connection, TENANT_STORE_CHANGELOG_PARAMETERS, normalRun);
+    }
+
+    /**
+     * The encryption tasks get their {@link DatabasePasswordEncryptor} from the Spring context (they keep it in a
+     * static field). This gives them one that uses the default master password, without starting the application.
+     */
+    static void initPasswordEncryptionTasks() {
+        FineractProperties properties = new FineractProperties();
+        FineractProperties.FineractTenantProperties tenant = new FineractProperties.FineractTenantProperties();
+        tenant.setMasterPassword(MASTER_PASSWORD);
+        tenant.setEncryption(DatabasePasswordEncryptor.DEFAULT_ENCRYPTION);
+        properties.setTenant(tenant);
+        // DatabasePasswordEncryptor reads this fallback even when the tenant master password is set
+        FineractProperties.FineractDatabaseProperties database = new FineractProperties.FineractDatabaseProperties();
+        database.setDefaultMasterPassword(MASTER_PASSWORD);
+        properties.setDatabase(database);
+        try (GenericApplicationContext context = new GenericApplicationContext()) {
+            context.registerBean(DatabasePasswordEncryptor.class, () -> new DatabasePasswordEncryptor(properties));
+            context.refresh();
+            new TenantPasswordEncryptionTask().setApplicationContext(context);
+            new TenantReadOnlyPasswordEncryptionTask().setApplicationContext(context);
         }
     }
 

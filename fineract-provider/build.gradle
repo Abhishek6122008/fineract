@@ -411,12 +411,13 @@ sourceSets {
 
 tasks.register('generateAggregatedChangelogs', JavaExec) {
     group = 'liquibase'
-    description = 'Builds a fresh tenant database through db.changelog-master.xml and generates the aggregated DDL and DML from it. ' +
-            'Properties: aggregationDbType (postgresql or mysql), aggregationJdbcUrl, aggregationUsername, aggregationPassword. ' +
-            'The database must exist and be empty.'
+    description = 'Builds a fresh tenant store and tenant database through db.changelog-master.xml and generates the aggregated DDL and DML from them. ' +
+            'Properties: aggregationDbType (postgresql or mysql), aggregationTenantStoreJdbcUrl, aggregationJdbcUrl (tenant), ' +
+            'aggregationUsername, aggregationPassword. Both databases must exist and be empty.'
 
     def dbType = (project.findProperty('aggregationDbType') ?: 'postgresql').toString()
     def defaultUrl = dbType == 'mysql' ? 'jdbc:mysql://localhost:3306/fineract_aggregation' : 'jdbc:postgresql://localhost:5432/fineract_aggregation'
+    def defaultTenantStoreUrl = defaultUrl + '_tenants'
     def defaultUsername = dbType == 'mysql' ? project.ext.mysqlUser : project.ext.pgUser
     def defaultPassword = dbType == 'mysql' ? project.ext.mysqlPassword : project.ext.pgPassword
 
@@ -424,6 +425,7 @@ tasks.register('generateAggregatedChangelogs', JavaExec) {
     mainClass = 'org.apache.fineract.infrastructure.core.service.migration.aggregation.AggregatedChangelogGenerator'
     args = [
         dbType,
+        (project.findProperty('aggregationTenantStoreJdbcUrl') ?: defaultTenantStoreUrl).toString(),
         (project.findProperty('aggregationJdbcUrl') ?: defaultUrl).toString(),
         (project.findProperty('aggregationUsername') ?: defaultUsername).toString(),
         layout.buildDirectory.dir('aggregated-changelogs').get().asFile.path
