@@ -18,16 +18,21 @@
  */
 package org.apache.fineract.infrastructure.core.service.migration.aggregation;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import liquibase.Scope;
 import liquibase.command.CommandScope;
 import liquibase.command.core.GenerateChangelogCommandStep;
@@ -54,11 +59,12 @@ import org.springframework.jdbc.datasource.SingleConnectionDataSource;
  * {@link TenantDatabaseUpgradeService} does on a first start, and runs Liquibase {@code generateChangelog} on each:
  * once for the schema (DDL) and once for the data (DML).
  * <p>
- * The output is the raw Liquibase output. Post-processing (ids, author, {@code dbms}, preconditions,
- * {@code logicalFilePath}, foreign keys) is done in a later step.
+ * The raw Liquibase output goes to {@code <output dir>/raw/<db type>/}, together with the sequence positions on
+ * PostgreSQL. {@link AggregatedChangelogPostProcessor} then writes the aggregated changelogs to
+ * {@code <output dir>/<db type>/}.
  * <p>
- * Arguments: {@code <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir>}. The password
- * is read from the {@code AGGREGATION_DB_PASSWORD} environment variable. Both databases must be empty.
+ * Arguments: {@code <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release>}.
+ * The password is read from the {@code AGGREGATION_DB_PASSWORD} environment variable. Both databases must be empty.
  */
 public final class AggregatedChangelogGenerator {
 
@@ -67,6 +73,26 @@ public final class AggregatedChangelogGenerator {
     static final String DDL_DIFF_TYPES = "tables,columns,indexes,foreignkeys,primarykeys,uniqueconstraints,sequences,views";
     static final String DML_DIFF_TYPES = "data";
     static final String AUTHOR = "fineract";
+
+    /**
+     * Every sequence of the current schema, with the table column that owns it (serial or identity), if any, and its
+     * state. {@code pg_sequences.last_value} is null when {@code is_called} is false, which is the state the
+     * changelogs' own {@code setval(..., false)} calls leave behind, so the state is read from the sequence itself.
+     */
+    static final String SEQUENCE_POSITIONS_SQL = """
+            SELECT s.sequencename, t.relname, a.attname, (xpath('/row/last_value/text()', v.state))[1]::text,
+                (xpath('/row/is_called/text()', v.state))[1]::text, s.start_value
+            FROM pg_sequences s
+            CROSS JOIN LATERAL (SELECT query_to_xml(format('SELECT last_value, is_called FROM %I.%I', s.schemaname, s.sequencename),
+                false, true, '') AS state) v
+            JOIN pg_class c ON c.relname = s.sequencename AND c.relkind = 'S' AND c.relnamespace = to_regnamespace(s.schemaname)
+            LEFT JOIN pg_depend d ON d.objid = c.oid AND d.classid = 'pg_class'::regclass
+                AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+            LEFT JOIN pg_class t ON t.oid = d.refobjid
+            LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+            WHERE s.schemaname = current_schema()
+            ORDER BY s.sequencename
+            """;
 
     // Same default as fineract.tenant.config.rounding-mode in application.properties
     static final Map<String, String> TENANT_CHANGELOG_PARAMETERS = Map.of("fineract.tenant.rounding-mode", "6");
@@ -92,9 +118,9 @@ public final class AggregatedChangelogGenerator {
     private AggregatedChangelogGenerator() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 5) {
+        if (args.length != 6) {
             throw new IllegalArgumentException(
-                    "Usage: AggregatedChangelogGenerator <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir>");
+                    "Usage: AggregatedChangelogGenerator <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release>");
         }
         String dbType = args[0].toLowerCase(Locale.ROOT);
         if (!List.of("postgresql", "mysql").contains(dbType)) {
@@ -104,7 +130,9 @@ public final class AggregatedChangelogGenerator {
         String tenantUrl = args[2];
         String username = args[3];
         String password = System.getenv().getOrDefault(PASSWORD_ENV, "");
+        Path rawDir = Path.of(args[4]).resolve("raw").resolve(dbType);
         Path outputDir = Path.of(args[4]).resolve(dbType);
+        String release = args[5];
 
         System.setProperty("liquibase.analytics.enabled", "false");
         try (Connection tenantStore = DriverManager.getConnection(tenantStoreUrl, username, password);
@@ -112,16 +140,41 @@ public final class AggregatedChangelogGenerator {
             checkEmpty(tenantStore);
             checkEmpty(tenant);
             buildTenantStore(tenantStore, dbType);
-            generateDdlAndDml(tenantStore, outputDir.resolve("tenant-store"));
+            generateDdlAndDml(tenantStore, dbType, rawDir.resolve("tenant-store"));
             buildTenantDatabase(tenant, dbType);
-            generateDdlAndDml(tenant, outputDir.resolve("tenant"));
+            generateDdlAndDml(tenant, dbType, rawDir.resolve("tenant"));
         }
+        AggregatedChangelogPostProcessor.process(dbType, rawDir, outputDir, release);
     }
 
-    private static void generateDdlAndDml(Connection connection, Path outputDir) throws Exception {
+    private static void generateDdlAndDml(Connection connection, String dbType, Path outputDir) throws Exception {
         Files.createDirectories(outputDir);
         generateChangelog(connection, outputDir.resolve("ddl.xml"), DDL_DIFF_TYPES);
         generateChangelog(connection, outputDir.resolve("dml.xml"), DML_DIFF_TYPES);
+        if ("postgresql".equals(dbType)) {
+            writeSequencePositions(connection, outputDir.resolve(AggregatedChangelogPostProcessor.SEQUENCES_FILE));
+        }
+    }
+
+    /**
+     * Writes the state of every PostgreSQL sequence that has been used or set, one per line:
+     * {@code sequence<TAB>table<TAB>column<TAB>last value<TAB>is called}, with table and column empty when no column
+     * owns the sequence. Sequences still at their start are left out, because a freshly created one is in the same
+     * state.
+     */
+    static void writeSequencePositions(Connection connection, Path file) throws SQLException, IOException {
+        List<String> lines = new ArrayList<>();
+        try (Statement statement = connection.createStatement(); ResultSet sequences = statement.executeQuery(SEQUENCE_POSITIONS_SQL)) {
+            while (sequences.next()) {
+                boolean called = Boolean.parseBoolean(sequences.getString(5));
+                if (!called && sequences.getLong(4) == sequences.getLong(6)) {
+                    continue;
+                }
+                lines.add(String.join("\t", sequences.getString(1), Objects.toString(sequences.getString(2), ""),
+                        Objects.toString(sequences.getString(3), ""), sequences.getString(4), Boolean.toString(called)));
+            }
+        }
+        Files.write(file, lines, StandardCharsets.UTF_8);
     }
 
     /**

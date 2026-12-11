@@ -426,7 +426,8 @@ tasks.register('generateAggregatedChangelogs', JavaExec) {
     group = 'liquibase'
     description = 'Builds a fresh tenant store and tenant database through db.changelog-master.xml and generates the aggregated DDL and DML from them. ' +
             'Properties: aggregationDbType (postgresql or mysql), aggregationTenantStoreJdbcUrl, aggregationJdbcUrl (tenant), ' +
-            'aggregationUsername, aggregationPassword. Both databases must exist and be empty.'
+            'aggregationUsername, aggregationPassword, aggregationRelease (changeset id prefix, default 1.18.0). ' +
+            'Both databases must exist and be empty. Raw output goes to build/aggregated-changelogs/raw/<db>, the aggregated changelogs to build/aggregated-changelogs/<db>.'
 
     def dbType = (project.findProperty('aggregationDbType') ?: 'postgresql').toString()
     def defaultUrl = dbType == 'mysql' ? 'jdbc:mysql://localhost:3306/fineract_aggregation' : 'jdbc:postgresql://localhost:5432/fineract_aggregation'
@@ -441,7 +442,8 @@ tasks.register('generateAggregatedChangelogs', JavaExec) {
         (project.findProperty('aggregationTenantStoreJdbcUrl') ?: defaultTenantStoreUrl).toString(),
         (project.findProperty('aggregationJdbcUrl') ?: defaultUrl).toString(),
         (project.findProperty('aggregationUsername') ?: defaultUsername).toString(),
-        layout.buildDirectory.dir('aggregated-changelogs').get().asFile.path
+        layout.buildDirectory.dir('aggregated-changelogs').get().asFile.path,
+        (project.findProperty('aggregationRelease') ?: '1.18.0').toString()
     ]
     environment 'AGGREGATION_DB_PASSWORD', (project.findProperty('aggregationPassword') ?: defaultPassword).toString()
     systemProperty 'user.timezone', 'UTC'
