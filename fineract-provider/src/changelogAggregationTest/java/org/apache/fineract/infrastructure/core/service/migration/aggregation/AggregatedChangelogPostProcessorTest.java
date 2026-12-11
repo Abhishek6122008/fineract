@@ -370,5 +370,68 @@ class AggregatedChangelogPostProcessorTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> AggregatedChangelogPostProcessor.process("oracle", raw, out, "1.18.0"))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AggregatedChangelogPostProcessor.process("postgresql", raw, out, "1.18.0", "1.17"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void skipsEveryChangeSetOnADatabaseThatHasThePreviousRelease() throws Exception {
+        AggregatedChangelogPostProcessor.process("postgresql", raw, out, "1.18.0", "1.17.0");
+
+        for (String database : AggregatedChangelogPostProcessor.DATABASES) {
+            for (String kind : List.of("ddl", "dml", "fk")) {
+                Document changelog = AggregatedChangelogPostProcessor.parse(out.resolve(database).resolve(kind + ".xml"));
+                List<Element> changeSets = AggregatedChangelogPostProcessor.changeSets(changelog);
+                assertThat(changeSets).isNotEmpty();
+                for (Element changeSet : changeSets) {
+                    assertMarkRanUnlessReleaseRan(changeSet, "release-1.17.0", "db/changelog/" + database + "/release-markers.xml");
+                }
+            }
+        }
+    }
+
+    @Test
+    void leavesThePreconditionsOutWithoutAPreviousRelease() throws Exception {
+        AggregatedChangelogPostProcessor.process("postgresql", raw, out, "1.18.0", AggregatedChangelogPostProcessor.NO_PREVIOUS_RELEASE);
+
+        Document ddl = AggregatedChangelogPostProcessor.parse(out.resolve("tenant").resolve("ddl.xml"));
+        assertThat(ddl.getElementsByTagNameNS(AggregatedChangelogPostProcessor.NAMESPACE, "preConditions").getLength()).isZero();
+    }
+
+    @Test
+    void handKeptDefaultTenantChangelogHasTheSamePreconditions() throws Exception {
+        Path file = out.resolve("default-tenant.xml");
+        try (var in = getClass().getResourceAsStream("/db/changelog/tenant-store/aggregated/default-tenant.xml")) {
+            assertThat(in).isNotNull();
+            Files.copy(in, file);
+        }
+        List<Element> changeSets = AggregatedChangelogPostProcessor.changeSets(AggregatedChangelogPostProcessor.parse(file));
+        assertThat(changeSets).isNotEmpty();
+        for (Element changeSet : changeSets) {
+            assertMarkRanUnlessReleaseRan(changeSet, "release-1.17.0", AggregatedChangelogPostProcessor.releaseMarkerFile("tenant-store"));
+        }
+    }
+
+    private static void assertMarkRanUnlessReleaseRan(Element changeSet, String markerId, String markerFile) {
+        Element preConditions = firstElement(changeSet);
+        assertThat(preConditions.getLocalName()).as("first element of %s", changeSet.getAttribute("id")).isEqualTo("preConditions");
+        assertThat(preConditions.getAttribute("onFail")).isEqualTo("MARK_RAN");
+        Element not = firstElement(preConditions);
+        assertThat(not.getLocalName()).isEqualTo("not");
+        Element changeSetExecuted = firstElement(not);
+        assertThat(changeSetExecuted.getLocalName()).isEqualTo("changeSetExecuted");
+        assertThat(changeSetExecuted.getAttribute("id")).isEqualTo(markerId);
+        assertThat(changeSetExecuted.getAttribute("author")).isEqualTo("fineract");
+        assertThat(changeSetExecuted.getAttribute("changeLogFile")).isEqualTo(markerFile);
+    }
+
+    private static Element firstElement(Element parent) {
+        NodeList children = parent.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            if (children.item(i) instanceof Element element) {
+                return element;
+            }
+        }
+        throw new IllegalArgumentException("No child element in " + parent.getLocalName());
     }
 }

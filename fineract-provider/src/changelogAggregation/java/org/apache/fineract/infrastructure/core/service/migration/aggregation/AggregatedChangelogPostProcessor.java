@@ -70,10 +70,12 @@ import org.xml.sax.SAXException;
  * <li>PostgreSQL: {@code dml.xml} ends with a changeset that moves every sequence to its position in the source
  * database (from the {@code sequences.tsv} the generator writes), because inserts with explicit ids don't move
  * them</li>
+ * <li>every changeset gets the precondition that skips it (MARK_RAN) on a database that already has the previous
+ * release, see {@link #addPreconditions}</li>
  * </ul>
  * It only reads files, so it can be run again without a database. Arguments:
- * {@code <postgresql|mysql> <raw dir> <output dir> <release>}, where both directories hold {@code tenant/} and
- * {@code tenant-store/} of one variant.
+ * {@code <postgresql|mysql> <raw dir> <output dir> <release> <previous release|none>}, where both directories hold
+ * {@code tenant/} and {@code tenant-store/} of one variant.
  */
 public final class AggregatedChangelogPostProcessor {
 
@@ -85,6 +87,8 @@ public final class AggregatedChangelogPostProcessor {
     static final String FOREIGN_KEY_RULES_FILE = "foreign-key-rules.tsv";
     static final String CHECK_CONSTRAINTS_FILE = "check-constraints.tsv";
     static final String TINYINT1_COLUMNS_FILE = "tinyint1-columns.tsv";
+    /** Value of the previous release argument that leaves the preconditions out. */
+    static final String NO_PREVIOUS_RELEASE = "none";
 
     /**
      * Tenant store tables whose rows depend on runtime properties and the encryption key (the default tenant and its
@@ -121,17 +125,26 @@ public final class AggregatedChangelogPostProcessor {
     private AggregatedChangelogPostProcessor() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) {
+        if (args.length != 5) {
             throw new IllegalArgumentException(
-                    "Usage: AggregatedChangelogPostProcessor <postgresql|mysql> <raw dir> <output dir> <release>");
+                    "Usage: AggregatedChangelogPostProcessor <postgresql|mysql> <raw dir> <output dir> <release> <previous release|none>");
         }
-        process(args[0].toLowerCase(Locale.ROOT), Path.of(args[1]), Path.of(args[2]), args[3]);
+        process(args[0].toLowerCase(Locale.ROOT), Path.of(args[1]), Path.of(args[2]), args[3], args[4]);
     }
 
+    /**
+     * Same as {@link #process(String, Path, Path, String, String)} without preconditions.
+     */
     static void process(String dbType, Path rawDir, Path outputDir, String release) throws Exception {
-        if (!RELEASE.matcher(release).matches()) {
-            throw new IllegalArgumentException("Release must look like 1.18.0, not " + release);
-        }
+        process(dbType, rawDir, outputDir, release, NO_PREVIOUS_RELEASE);
+    }
+
+    /**
+     * Writes the aggregated changelogs of one variant. {@code previousRelease} is the release whose marker makes the
+     * changesets MARK_RAN (for example {@code 1.17.0}), or {@link #NO_PREVIOUS_RELEASE} to leave the preconditions out.
+     */
+    static void process(String dbType, Path rawDir, Path outputDir, String release, String previousRelease) throws Exception {
+        checkReleases(release, previousRelease);
         String dbms = dbms(dbType);
         for (String database : DATABASES) {
             Path raw = rawDir.resolve(database);
@@ -159,9 +172,24 @@ public final class AggregatedChangelogPostProcessor {
             finish(ddl, release, "ddl", logicalDir + "ddl.xml", dbms);
             finish(dml, release, "dml", logicalDir + "dml.xml", dbms);
             finish(fk, release, "fk", logicalDir + "fk.xml", dbms);
+            if (!NO_PREVIOUS_RELEASE.equals(previousRelease)) {
+                for (Document changelog : List.of(ddl, dml, fk)) {
+                    addPreconditions(changelog, database, previousRelease);
+                }
+            }
             write(ddl, out.resolve("ddl.xml"));
             write(dml, out.resolve("dml.xml"));
             write(fk, out.resolve("fk.xml"));
+        }
+    }
+
+    static void checkReleases(String release, String previousRelease) {
+        if (!RELEASE.matcher(release).matches()) {
+            throw new IllegalArgumentException("Release must look like 1.18.0, not " + release);
+        }
+        if (!NO_PREVIOUS_RELEASE.equals(previousRelease) && !RELEASE.matcher(previousRelease).matches()) {
+            throw new IllegalArgumentException(
+                    "Previous release must look like 1.17.0 or be " + NO_PREVIOUS_RELEASE + ", not " + previousRelease);
         }
     }
 
@@ -513,6 +541,46 @@ public final class AggregatedChangelogPostProcessor {
             changeSet.setAttribute("id", release + "-" + kind + "-" + number++);
             changeSet.setAttribute("author", AUTHOR);
             changeSet.setAttribute("dbms", dbms);
+        }
+    }
+
+    /**
+     * The release marker changelog of a database, as written by FINERACT-3381. Its {@code logicalFilePath} is what
+     * {@code DATABASECHANGELOG.FILENAME} holds for the marker changesets.
+     */
+    static String releaseMarkerFile(String database) {
+        return "db/changelog/" + database + "/release-markers.xml";
+    }
+
+    /**
+     * Gives every changeset the precondition that skips it on a database that is already on the previous release, so
+     * the aggregated changesets only run on a fresh database:
+     *
+     * <pre>
+     * &lt;preConditions onFail="MARK_RAN"&gt;
+     *   &lt;not&gt;&lt;changeSetExecuted id="release-1.17.0" author="fineract" changeLogFile="db/changelog/tenant/release-markers.xml"/&gt;&lt;/not&gt;
+     * &lt;/preConditions&gt;
+     * </pre>
+     *
+     * This is the precondition proposed in FINERACT-3383. The rules are to be agreed on dev@; if they change, this is
+     * the one place to change (the hand-kept {@code tenant-store/aggregated/default-tenant.xml} has the same
+     * precondition).
+     */
+    static void addPreconditions(Document changelog, String database, String previousRelease) {
+        for (Element changeSet : changeSets(changelog)) {
+            if (firstChild(changeSet, "preConditions") != null) {
+                throw new IllegalStateException("Changeset " + changeSet.getAttribute("id") + " already has preconditions");
+            }
+            Element changeSetExecuted = changelog.createElementNS(NAMESPACE, "changeSetExecuted");
+            changeSetExecuted.setAttribute("id", "release-" + previousRelease);
+            changeSetExecuted.setAttribute("author", AUTHOR);
+            changeSetExecuted.setAttribute("changeLogFile", releaseMarkerFile(database));
+            Element not = changelog.createElementNS(NAMESPACE, "not");
+            not.appendChild(changeSetExecuted);
+            Element preConditions = changelog.createElementNS(NAMESPACE, "preConditions");
+            preConditions.setAttribute("onFail", "MARK_RAN");
+            preConditions.appendChild(not);
+            changeSet.insertBefore(preConditions, changeSet.getFirstChild());
         }
     }
 

@@ -68,7 +68,8 @@ import org.springframework.jdbc.datasource.SingleConnectionDataSource;
  * PostgreSQL, the sequence positions. {@link AggregatedChangelogPostProcessor} then writes the aggregated changelogs to
  * {@code <output dir>/<db type>/}.
  * <p>
- * Arguments: {@code <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release>}.
+ * Arguments:
+ * {@code <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release> <previous release|none>}.
  * The password is read from the {@code AGGREGATION_DB_PASSWORD} environment variable. Both databases must be empty.
  */
 public final class AggregatedChangelogGenerator {
@@ -180,9 +181,9 @@ public final class AggregatedChangelogGenerator {
     private AggregatedChangelogGenerator() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 6) {
+        if (args.length != 7) {
             throw new IllegalArgumentException(
-                    "Usage: AggregatedChangelogGenerator <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release>");
+                    "Usage: AggregatedChangelogGenerator <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release> <previous release|none>");
         }
         String dbType = args[0].toLowerCase(Locale.ROOT);
         if (!List.of("postgresql", "mysql").contains(dbType)) {
@@ -195,6 +196,8 @@ public final class AggregatedChangelogGenerator {
         Path rawDir = Path.of(args[4]).resolve("raw").resolve(dbType);
         Path outputDir = Path.of(args[4]).resolve(dbType);
         String release = args[5];
+        String previousRelease = args[6];
+        AggregatedChangelogPostProcessor.checkReleases(release, previousRelease);
 
         System.setProperty("liquibase.analytics.enabled", "false");
         Properties connectionProperties = new Properties();
@@ -213,7 +216,7 @@ public final class AggregatedChangelogGenerator {
             buildTenantDatabase(tenant, dbType);
             generateDdlAndDml(tenant, dbType, rawDir.resolve("tenant"));
         }
-        AggregatedChangelogPostProcessor.process(dbType, rawDir, outputDir, release);
+        AggregatedChangelogPostProcessor.process(dbType, rawDir, outputDir, release, previousRelease);
     }
 
     private static void generateDdlAndDml(Connection connection, String dbType, Path outputDir) throws Exception {

@@ -426,7 +426,8 @@ tasks.register('generateAggregatedChangelogs', JavaExec) {
     group = 'liquibase'
     description = 'Builds a fresh tenant store and tenant database through db.changelog-master.xml and generates the aggregated DDL and DML from them. ' +
             'Properties: aggregationDbType (postgresql or mysql), aggregationTenantStoreJdbcUrl, aggregationJdbcUrl (tenant), ' +
-            'aggregationUsername, aggregationPassword, aggregationRelease (changeset id prefix, default 1.18.0). ' +
+            'aggregationUsername, aggregationPassword, aggregationRelease (changeset id prefix, default 1.18.0), ' +
+            'aggregationPreviousRelease (release whose marker makes the changesets MARK_RAN, default 1.17.0; none leaves the preconditions out). ' +
             'Both databases must exist and be empty. Raw output goes to build/aggregated-changelogs/raw/<db>, the aggregated changelogs to build/aggregated-changelogs/<db>.'
 
     def dbType = (project.findProperty('aggregationDbType') ?: 'postgresql').toString()
@@ -443,7 +444,8 @@ tasks.register('generateAggregatedChangelogs', JavaExec) {
         (project.findProperty('aggregationJdbcUrl') ?: defaultUrl).toString(),
         (project.findProperty('aggregationUsername') ?: defaultUsername).toString(),
         layout.buildDirectory.dir('aggregated-changelogs').get().asFile.path,
-        (project.findProperty('aggregationRelease') ?: '1.18.0').toString()
+        (project.findProperty('aggregationRelease') ?: '1.18.0').toString(),
+        (project.findProperty('aggregationPreviousRelease') ?: '1.17.0').toString()
     ]
     environment 'AGGREGATION_DB_PASSWORD', (project.findProperty('aggregationPassword') ?: defaultPassword).toString()
     systemProperty 'user.timezone', 'UTC'
@@ -453,7 +455,7 @@ tasks.register('generateAggregatedChangelogs', JavaExec) {
 tasks.register('postProcessAggregatedChangelogs', JavaExec) {
     group = 'liquibase'
     description = 'Runs only the post-processing step of generateAggregatedChangelogs again, on the raw output in build/aggregated-changelogs/raw/<db>, without a database. ' +
-            'Properties: aggregationDbType (postgresql or mysql), aggregationRelease (default 1.18.0).'
+            'Properties: aggregationDbType (postgresql or mysql), aggregationRelease (default 1.18.0), aggregationPreviousRelease (default 1.17.0, or none).'
 
     def dbType = (project.findProperty('aggregationDbType') ?: 'postgresql').toString()
     def outputDir = layout.buildDirectory.dir('aggregated-changelogs').get().asFile
@@ -464,7 +466,8 @@ tasks.register('postProcessAggregatedChangelogs', JavaExec) {
         dbType,
         new File(outputDir, "raw/${dbType}").path,
         new File(outputDir, dbType).path,
-        (project.findProperty('aggregationRelease') ?: '1.18.0').toString()
+        (project.findProperty('aggregationRelease') ?: '1.18.0').toString(),
+        (project.findProperty('aggregationPreviousRelease') ?: '1.17.0').toString()
     ]
     outputs.upToDateWhen { false }
 }
