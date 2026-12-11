@@ -472,6 +472,26 @@ tasks.register('postProcessAggregatedChangelogs', JavaExec) {
     outputs.upToDateWhen { false }
 }
 
+tasks.register('archiveReleaseChangelogs', JavaExec) {
+    group = 'liquibase'
+    description = 'Moves the standalone changelogs that shipped in a release to the archive and removes their includes from the master changelogs, ' +
+            'once the aggregated changelogs replace them. Prints what it would do unless archiveApply=true. ' +
+            'Properties: archiveReleaseRef (git ref of the release, default 1.17.0; - archives everything reachable), ' +
+            'archiveDir (per module, default src/archive), archiveExtraDirs (comma separated, default the upgrades/ changelogs; - for none), ' +
+            'archiveApply (default false).'
+
+    classpath = sourceSets.changelogAggregation.runtimeClasspath
+    mainClass = 'org.apache.fineract.infrastructure.core.service.migration.aggregation.ChangelogArchiver'
+    args = [
+        rootDir.path,
+        (project.findProperty('archiveReleaseRef') ?: '1.17.0').toString(),
+        (project.findProperty('archiveDir') ?: 'src/archive').toString(),
+        (project.findProperty('archiveExtraDirs') ?: 'default').toString(),
+        (project.findProperty('archiveApply') ?: 'false').toString()
+    ]
+    outputs.upToDateWhen { false }
+}
+
 cucumber {
     tags = 'not @ignore'
     main = 'io.cucumber.core.cli.Main'
