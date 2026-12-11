@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
 
 class AggregatedChangelogPostProcessorTest {
 
@@ -172,6 +173,195 @@ class AggregatedChangelogPostProcessorTest {
         AggregatedChangelogPostProcessor.process("mysql", raw, out, "1.18.0");
 
         assertThat(Files.readString(out.resolve("tenant/dml.xml"), StandardCharsets.UTF_8)).doesNotContain("setval");
+    }
+
+    @Test
+    void fixesDefaultValuesTheDatabaseWouldNotTakeBack() throws Exception {
+        String columns = HEADER + """
+                    <changeSet author="someone" id="1">
+                        <createTable tableName="m_loan">
+                            <column defaultValueComputed="curdate()" name="submitted_on_date" type="date"/>
+                            <column defaultValueComputed="CURRENT_TIMESTAMP(6)" name="created_on_utc" type="datetime(6)"/>
+                            <column defaultValueComputed="now()" name="updated_on" type="timestamp"/>
+                            <column defaultValue="NULL::character varying" name="external_id" type="VARCHAR(100)"/>
+                            <column defaultValueComputed="NULL::numeric" name="amount" type="numeric(19, 6)"/>
+                            <column defaultValue="NULL" name="note" type="VARCHAR(100)"/>
+                        </createTable>
+                    </changeSet>
+                </databaseChangeLog>
+                """;
+        Document mysql = parse(columns);
+        AggregatedChangelogPostProcessor.fixDefaultValues(mysql, "mysql");
+        assertThat(column(mysql, "submitted_on_date").getAttribute("defaultValueComputed")).isEqualTo("(curdate())");
+        assertThat(column(mysql, "created_on_utc").getAttribute("defaultValueComputed")).isEqualTo("CURRENT_TIMESTAMP(6)");
+        assertThat(column(mysql, "updated_on").getAttribute("defaultValueComputed")).isEqualTo("now()");
+
+        Document postgresql = parse(columns);
+        AggregatedChangelogPostProcessor.fixDefaultValues(postgresql, "postgresql");
+        assertThat(column(postgresql, "external_id").hasAttribute("defaultValue")).isFalse();
+        assertThat(column(postgresql, "external_id").getAttribute("defaultValueComputed")).isEqualTo("NULL::character varying");
+        assertThat(column(postgresql, "amount").getAttribute("defaultValueComputed")).isEqualTo("NULL::numeric");
+        assertThat(column(postgresql, "note").getAttribute("defaultValue")).isEqualTo("NULL");
+        assertThat(column(postgresql, "submitted_on_date").getAttribute("defaultValueComputed")).isEqualTo("curdate()");
+    }
+
+    @Test
+    void keepsSourceIndexNamesAndAddsBackLeftOutIndexes() throws Exception {
+        Document ddl = parse(HEADER + """
+                    <changeSet author="someone" id="1">
+                        <createTable tableName="m_appuser">
+                            <column autoIncrement="true" name="id" type="BIGINT"/>
+                            <column name="username" type="VARCHAR(100)">
+                                <constraints nullable="false" unique="true"/>
+                            </column>
+                            <column name="tenant_id" type="VARCHAR(100)">
+                                <constraints unique="true"/>
+                            </column>
+                            <column name="email" type="VARCHAR(100)">
+                                <constraints unique="true"/>
+                            </column>
+                            <column name="office_id" type="BIGINT"/>
+                        </createTable>
+                    </changeSet>
+                    <changeSet author="someone" id="2">
+                        <createIndex indexName="ix_office" tableName="m_appuser">
+                            <column name="office_id"/>
+                        </createIndex>
+                    </changeSet>
+                </databaseChangeLog>
+                """);
+        Document fk = parse(HEADER + """
+                    <changeSet author="someone" id="3">
+                        <addForeignKeyConstraint baseColumnNames="office_id" baseTableName="m_appuser" constraintName="FK_office" \
+                referencedColumnNames="id" referencedTableName="m_office"/>
+                    </changeSet>
+                </databaseChangeLog>
+                """);
+        List<String> indexes = List.of("m_appuser\tusername_org\ttrue\tusername\t", //
+                "m_appuser\tidx_tenant_id\ttrue\ttenant_id\t", //
+                "m_appuser\ttenant_id\ttrue\ttenant_id\t", //
+                "m_appuser\tix_office\tfalse\toffice_id\t", //
+                "m_appuser\tFK_office\tfalse\toffice_id\t", //
+                "m_appuser\tix_username_office\tfalse\tusername,office_id DESC\t");
+
+        AggregatedChangelogPostProcessor.restoreIndexes(ddl, fk, indexes);
+
+        Element username = (Element) column(ddl, "username")
+                .getElementsByTagNameNS(AggregatedChangelogPostProcessor.NAMESPACE, "constraints").item(0);
+        assertThat(username.getAttribute("uniqueConstraintName")).isEqualTo("username_org");
+        // of two unique indexes on one column, the one MySQL names after the column stays inline
+        Element tenantId = (Element) column(ddl, "tenant_id")
+                .getElementsByTagNameNS(AggregatedChangelogPostProcessor.NAMESPACE, "constraints").item(0);
+        assertThat(tenantId.getAttribute("uniqueConstraintName")).isEqualTo("tenant_id");
+        // no source index for the column: left as it is
+        Element email = (Element) column(ddl, "email").getElementsByTagNameNS(AggregatedChangelogPostProcessor.NAMESPACE, "constraints")
+                .item(0);
+        assertThat(email.hasAttribute("uniqueConstraintName")).isFalse();
+
+        List<Element> changeSets = AggregatedChangelogPostProcessor.changeSets(ddl);
+        assertThat(changeSets).hasSize(4);
+        Element addedUnique = (Element) changeSets.get(2).getFirstChild();
+        assertThat(addedUnique.getAttribute("indexName")).isEqualTo("idx_tenant_id");
+        assertThat(addedUnique.getAttribute("unique")).isEqualTo("true");
+        Element addedComposite = (Element) changeSets.get(3).getFirstChild();
+        assertThat(addedComposite.getAttribute("indexName")).isEqualTo("ix_username_office");
+        assertThat(addedComposite.hasAttribute("unique")).isFalse();
+        Element secondColumn = (Element) addedComposite.getChildNodes().item(1);
+        assertThat(secondColumn.getAttribute("name")).isEqualTo("office_id");
+        assertThat(secondColumn.getAttribute("descending")).isEqualTo("true");
+    }
+
+    @Test
+    void refusesToAddBackAnExpressionIndex() throws Exception {
+        Document ddl = parse(RAW_DDL);
+        Document fk = AggregatedChangelogPostProcessor.emptyCopy(ddl);
+
+        assertThatThrownBy(() -> AggregatedChangelogPostProcessor.restoreIndexes(ddl, fk,
+                List.of("m_office\tix_lower_name\tfalse\tlower((name)::text)\t"))).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("ix_lower_name");
+        assertThatThrownBy(() -> AggregatedChangelogPostProcessor.restoreIndexes(ddl, fk,
+                List.of("m_office\tix_active_parent\tfalse\tparent_id\t(parent_id IS NOT NULL)"))).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("ix_active_parent");
+    }
+
+    @Test
+    void addsCheckConstraintsAndForeignKeyRulesFromTheSourceDatabase() throws Exception {
+        for (String database : AggregatedChangelogPostProcessor.DATABASES) {
+            Files.writeString(raw.resolve(database).resolve(AggregatedChangelogPostProcessor.CHECK_CONSTRAINTS_FILE),
+                    "m_office\tchk_parent\tCHECK ((parent_id <> id))\n", StandardCharsets.UTF_8);
+            Files.writeString(raw.resolve(database).resolve(AggregatedChangelogPostProcessor.FOREIGN_KEY_RULES_FILE),
+                    "m_office\tfk_parent\tNO ACTION\tCASCADE\n", StandardCharsets.UTF_8);
+        }
+
+        AggregatedChangelogPostProcessor.process("mysql", raw, out, "1.18.0");
+
+        List<Element> ddl = AggregatedChangelogPostProcessor
+                .changeSets(AggregatedChangelogPostProcessor.parse(out.resolve("tenant/ddl.xml")));
+        assertThat(ddl.get(ddl.size() - 1).getTextContent())
+                .isEqualTo("ALTER TABLE m_office ADD CONSTRAINT chk_parent CHECK ((parent_id <> id))");
+        Element foreignKey = (Element) AggregatedChangelogPostProcessor.parse(out.resolve("tenant/fk.xml"))
+                .getElementsByTagNameNS(AggregatedChangelogPostProcessor.NAMESPACE, "addForeignKeyConstraint").item(0);
+        assertThat(foreignKey.getAttribute("onUpdate")).isEqualTo("NO ACTION");
+        assertThat(foreignKey.getAttribute("onDelete")).isEqualTo("CASCADE");
+    }
+
+    @Test
+    void keepsMysqlTinyint1Columns() throws Exception {
+        Document ddl = parse(RAW_DDL);
+
+        AggregatedChangelogPostProcessor.setTinyint1Types(ddl, List.of("m_office\tparent_id"));
+
+        assertThat(column(ddl, "parent_id").getAttribute("type")).isEqualTo("TINYINT(1)");
+        assertThat(column(ddl, "id").getAttribute("type")).isEqualTo("BIGINT");
+    }
+
+    @Test
+    void leavesTheRuntimeTenantStoreRowsOut() throws Exception {
+        Files.writeString(raw.resolve("tenant-store/dml.xml"), HEADER + """
+                    <changeSet author="someone" id="1">
+                        <insert tableName="tenant_server_connections">
+                            <column name="id" valueNumeric="1"/>
+                            <column name="schema_password" value="encrypted"/>
+                        </insert>
+                    </changeSet>
+                    <changeSet author="someone" id="2">
+                        <insert tableName="tenants">
+                            <column name="id" valueNumeric="1"/>
+                        </insert>
+                    </changeSet>
+                    <changeSet author="someone" id="3">
+                        <insert tableName="timezones">
+                            <column name="id" valueNumeric="1"/>
+                        </insert>
+                    </changeSet>
+                </databaseChangeLog>
+                """, StandardCharsets.UTF_8);
+
+        AggregatedChangelogPostProcessor.process("mysql", raw, out, "1.18.0");
+
+        String tenantStore = Files.readString(out.resolve("tenant-store/dml.xml"), StandardCharsets.UTF_8);
+        assertThat(tenantStore).contains("tableName=\"timezones\"").doesNotContain("tenant_server_connections", "tableName=\"tenants\"");
+        assertThat(AggregatedChangelogPostProcessor.changeSets(AggregatedChangelogPostProcessor.parse(out.resolve("tenant-store/dml.xml"))))
+                .hasSize(1);
+        // only the tenant store is affected
+        assertThat(Files.readString(out.resolve("tenant/dml.xml"), StandardCharsets.UTF_8)).contains("m_role_permission");
+    }
+
+    private Document parse(String changelog) throws Exception {
+        Path file = Files.createTempFile(raw, "changelog", ".xml");
+        Files.writeString(file, changelog, StandardCharsets.UTF_8);
+        return AggregatedChangelogPostProcessor.parse(file);
+    }
+
+    private static Element column(Document changelog, String name) {
+        NodeList columns = changelog.getElementsByTagNameNS(AggregatedChangelogPostProcessor.NAMESPACE, "column");
+        for (int i = 0; i < columns.getLength(); i++) {
+            Element column = (Element) columns.item(i);
+            if (name.equals(column.getAttribute("name"))) {
+                return column;
+            }
+        }
+        throw new IllegalArgumentException("No column " + name);
     }
 
     @Test

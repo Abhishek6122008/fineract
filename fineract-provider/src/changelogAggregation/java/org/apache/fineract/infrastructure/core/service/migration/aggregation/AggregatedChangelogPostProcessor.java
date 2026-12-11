@@ -26,8 +26,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
@@ -54,6 +58,14 @@ import org.xml.sax.SAXException;
  * <li>each file gets a fixed {@code logicalFilePath}, so the changesets keep their identity wherever the file is loaded
  * from</li>
  * <li>foreign keys move from {@code ddl.xml} to their own {@code fk.xml}, which runs after the data</li>
+ * <li>default values the database would not take back as written are fixed ({@code curdate()} on MySQL,
+ * {@code DEFAULT NULL::character varying} on PostgreSQL)</li>
+ * <li>indexes and unique constraints keep their source names, and indexes that {@code generateChangelog} leaves out are
+ * added back (from the {@code indexes.tsv} the generator writes)</li>
+ * <li>check constraints, which {@code generateChangelog} leaves out, are added, and foreign keys get the update and
+ * delete rules of the source database</li>
+ * <li>the tenant store rows that depend on runtime properties are left out (see
+ * {@link #RUNTIME_TENANT_STORE_TABLES})</li>
  * <li>the rows of each table are sorted, so a regenerated file only differs where the data differs</li>
  * <li>PostgreSQL: {@code dml.xml} ends with a changeset that moves every sequence to its position in the source
  * database (from the {@code sequences.tsv} the generator writes), because inserts with explicit ids don't move
@@ -69,8 +81,22 @@ public final class AggregatedChangelogPostProcessor {
     static final String AUTHOR = "fineract";
     static final List<String> DATABASES = List.of("tenant", "tenant-store");
     static final String SEQUENCES_FILE = "sequences.tsv";
+    static final String INDEXES_FILE = "indexes.tsv";
+    static final String FOREIGN_KEY_RULES_FILE = "foreign-key-rules.tsv";
+    static final String CHECK_CONSTRAINTS_FILE = "check-constraints.tsv";
+    static final String TINYINT1_COLUMNS_FILE = "tinyint1-columns.tsv";
+
+    /**
+     * Tenant store tables whose rows depend on runtime properties and the encryption key (the default tenant and its
+     * connection). They are left out of the generated data; the hand-kept
+     * {@code db/changelog/tenant-store/aggregated/default-tenant.xml} inserts them from the changelog parameters.
+     */
+    static final Set<String> RUNTIME_TENANT_STORE_TABLES = Set.of("tenant_server_connections", "tenants");
 
     private static final Pattern RELEASE = Pattern.compile("\\d+\\.\\d+\\.\\d+");
+    private static final Pattern POSTGRESQL_NULL_DEFAULT = Pattern.compile("(?i)NULL::[a-z ]+");
+    private static final Pattern MYSQL_DEFAULT_WITHOUT_PARENTHESES = Pattern
+            .compile("(?i)(CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP)(\\(\\d*\\))?");
     private static final String LICENSE = """
 
                 Licensed to the Apache Software Foundation (ASF) under one
@@ -115,11 +141,18 @@ public final class AggregatedChangelogPostProcessor {
             Document ddl = parse(raw.resolve("ddl.xml"));
             Document dml = parse(raw.resolve("dml.xml"));
             Document fk = emptyCopy(ddl);
+            fixDefaultValues(ddl, dbType);
             moveForeignKeys(ddl, fk);
+            restoreIndexes(ddl, fk, readSourceFile(raw, INDEXES_FILE));
+            addCheckConstraints(ddl, readSourceFile(raw, CHECK_CONSTRAINTS_FILE));
+            setTinyint1Types(ddl, readSourceFile(raw, TINYINT1_COLUMNS_FILE));
+            applyForeignKeyRules(fk, readSourceFile(raw, FOREIGN_KEY_RULES_FILE));
+            if ("tenant-store".equals(database)) {
+                removeRows(dml, RUNTIME_TENANT_STORE_TABLES);
+            }
             sortRows(dml);
-            Path sequences = raw.resolve(SEQUENCES_FILE);
-            if ("postgresql".equals(dbType) && Files.exists(sequences)) {
-                addSetvalChangeSet(dml, Files.readAllLines(sequences, StandardCharsets.UTF_8));
+            if ("postgresql".equals(dbType)) {
+                addSetvalChangeSet(dml, readSourceFile(raw, SEQUENCES_FILE));
             }
 
             String logicalDir = "db/changelog/" + database + "/aggregated/" + dbType + "/";
@@ -130,6 +163,14 @@ public final class AggregatedChangelogPostProcessor {
             write(dml, out.resolve("dml.xml"));
             write(fk, out.resolve("fk.xml"));
         }
+    }
+
+    /**
+     * The lines of one of the files the generator writes next to the raw changelogs, or none if it did not write it.
+     */
+    private static List<String> readSourceFile(Path rawDir, String fileName) throws IOException {
+        Path file = rawDir.resolve(fileName);
+        return Files.exists(file) ? Files.readAllLines(file, StandardCharsets.UTF_8) : List.of();
     }
 
     static String dbms(String dbType) {
@@ -152,6 +193,229 @@ public final class AggregatedChangelogPostProcessor {
             if (onlyForeignKeys) {
                 changeSet.getParentNode().removeChild(changeSet);
                 fk.getDocumentElement().appendChild(fk.importNode(changeSet, true));
+            }
+        }
+    }
+
+    /**
+     * Fixes default values that {@code generateChangelog} writes in a form the database does not take back:
+     * <ul>
+     * <li>PostgreSQL: a column with an explicit {@code DEFAULT NULL::character varying} comes out as
+     * {@code defaultValue}, which would make the default the string {@code 'NULL::character varying'}. It becomes a
+     * {@code defaultValueComputed}, like the {@code NULL::numeric} ones already are.</li>
+     * <li>MySQL: an expression default such as {@code curdate()} must be in parentheses; only the
+     * {@code CURRENT_TIMESTAMP} family may be written without them.</li>
+     * </ul>
+     */
+    static void fixDefaultValues(Document ddl, String dbType) {
+        for (Element column : elements(ddl, "column")) {
+            if ("postgresql".equals(dbType)) {
+                String value = column.getAttribute("defaultValue");
+                if (POSTGRESQL_NULL_DEFAULT.matcher(value).matches()) {
+                    column.removeAttribute("defaultValue");
+                    column.setAttribute("defaultValueComputed", value);
+                }
+            } else {
+                String computed = column.getAttribute("defaultValueComputed");
+                if (!computed.isEmpty() && !computed.startsWith("(") && !MYSQL_DEFAULT_WITHOUT_PARENTHESES.matcher(computed).matches()) {
+                    column.setAttribute("defaultValueComputed", "(" + computed + ")");
+                }
+            }
+        }
+    }
+
+    /**
+     * Gives every index and unique constraint of the source database its source name, and adds the ones that
+     * {@code generateChangelog} leaves out. Each line of {@code indexes.tsv} is
+     * {@code table<TAB>index<TAB>unique<TAB>columns<TAB>filter}, with the columns comma separated (a descending one
+     * ends with {@code " DESC"}); primary keys are not listed.
+     * <p>
+     * Two things are fixed here. MySQL: single-column unique constraints come out inline on the column, without their
+     * name, so the database would name them after the column (for example {@code username} instead of
+     * {@code username_org}), and error handling that matches on the name breaks. Both databases: an index with the same
+     * columns as another index or unique constraint is left out (for example
+     * {@code portfolio_command_source_composite_index}); such an index is added back as a {@code createIndex} changeset
+     * at the end of the schema.
+     */
+    static void restoreIndexes(Document ddl, Document fk, List<String> indexLines) {
+        List<SourceIndex> sourceIndexes = new ArrayList<>();
+        for (String line : indexLines) {
+            if (!line.isBlank()) {
+                sourceIndexes.add(SourceIndex.parse(line));
+            }
+        }
+        Set<String> generated = new HashSet<>();
+        for (Document changelog : List.of(ddl, fk)) {
+            for (Element element : elements(changelog, "*")) {
+                String table = element.hasAttribute("baseTableName") ? element.getAttribute("baseTableName")
+                        : element.getAttribute("tableName");
+                for (String attribute : List.of("indexName", "constraintName")) {
+                    if (element.hasAttribute(attribute)) {
+                        generated.add(key(table, element.getAttribute(attribute)));
+                    }
+                }
+            }
+        }
+        Map<String, Set<String>> tableColumns = new HashMap<>();
+        for (Element createTable : elements(ddl, "createTable")) {
+            String table = createTable.getAttribute("tableName");
+            Set<String> columns = tableColumns.computeIfAbsent(table.toLowerCase(Locale.ROOT), name -> new HashSet<>());
+            for (Element column : childElements(createTable)) {
+                columns.add(column.getAttribute("name").toLowerCase(Locale.ROOT));
+                Element constraints = firstChild(column, "constraints");
+                if (constraints == null || !"true".equals(constraints.getAttribute("unique"))) {
+                    continue;
+                }
+                if (constraints.hasAttribute("uniqueConstraintName")) {
+                    generated.add(key(table, constraints.getAttribute("uniqueConstraintName")));
+                    continue;
+                }
+                String columnName = column.getAttribute("name");
+                sourceIndexes.stream()
+                        .filter(index -> index.unique() && index.filter().isEmpty() && index.table().equalsIgnoreCase(table)
+                                && index.columns().size() == 1 && index.columns().get(0).equalsIgnoreCase(columnName)
+                                && !generated.contains(key(table, index.name())))
+                        .min(Comparator.comparing((SourceIndex index) -> !index.name().equalsIgnoreCase(columnName))
+                                .thenComparing(SourceIndex::name))
+                        .ifPresent(index -> {
+                            constraints.setAttribute("uniqueConstraintName", index.name());
+                            generated.add(key(table, index.name()));
+                        });
+            }
+        }
+        for (SourceIndex index : sourceIndexes) {
+            if (!generated.contains(key(index.table(), index.name()))) {
+                ddl.getDocumentElement().appendChild(createIndexChangeSet(ddl, index, tableColumns));
+            }
+        }
+    }
+
+    private static Element createIndexChangeSet(Document ddl, SourceIndex index, Map<String, Set<String>> tableColumns) {
+        Set<String> columns = tableColumns.getOrDefault(index.table().toLowerCase(Locale.ROOT), Set.of());
+        if (!index.filter().isEmpty() || !index.columns().stream()
+                .allMatch(column -> columns.contains(column.replaceFirst(" DESC$", "").toLowerCase(Locale.ROOT)))) {
+            throw new IllegalStateException("Index " + index.name() + " on " + index.table()
+                    + " is missing from the generated changelog and is not a plain column index, so it can't be added back: " + index);
+        }
+        Element createIndex = ddl.createElementNS(NAMESPACE, "createIndex");
+        createIndex.setAttribute("indexName", index.name());
+        createIndex.setAttribute("tableName", index.table());
+        if (index.unique()) {
+            createIndex.setAttribute("unique", "true");
+        }
+        for (String column : index.columns()) {
+            Element columnElement = ddl.createElementNS(NAMESPACE, "column");
+            columnElement.setAttribute("name", column.replaceFirst(" DESC$", ""));
+            if (column.endsWith(" DESC")) {
+                columnElement.setAttribute("descending", "true");
+            }
+            createIndex.appendChild(columnElement);
+        }
+        Element changeSet = ddl.createElementNS(NAMESPACE, "changeSet");
+        changeSet.appendChild(createIndex);
+        return changeSet;
+    }
+
+    private static String key(String table, String name) {
+        return (table + "." + name).toLowerCase(Locale.ROOT);
+    }
+
+    record SourceIndex(String table, String name, boolean unique, List<String> columns, String filter) {
+
+        static SourceIndex parse(String line) {
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 5 || fields[3].isEmpty()) {
+                throw new IllegalArgumentException("Bad line in " + INDEXES_FILE + ": " + line);
+            }
+            return new SourceIndex(fields[0], fields[1], Boolean.parseBoolean(fields[2]), List.of(fields[3].split(",")), fields[4]);
+        }
+    }
+
+    /**
+     * Adds the check constraints of the source database at the end of the schema, one {@code sql} changeset each,
+     * because {@code generateChangelog} leaves them out. Each line of {@code check-constraints.tsv} is
+     * {@code table<TAB>constraint<TAB>CHECK (condition)}, in the database's own SQL.
+     */
+    static void addCheckConstraints(Document ddl, List<String> checkLines) {
+        for (String line : checkLines) {
+            if (line.isBlank()) {
+                continue;
+            }
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 3 || !fields[2].startsWith("CHECK")) {
+                throw new IllegalArgumentException("Bad line in " + CHECK_CONSTRAINTS_FILE + ": " + line);
+            }
+            Element sql = ddl.createElementNS(NAMESPACE, "sql");
+            sql.setTextContent("ALTER TABLE " + fields[0] + " ADD CONSTRAINT " + fields[1] + " " + fields[2]);
+            Element changeSet = ddl.createElementNS(NAMESPACE, "changeSet");
+            changeSet.appendChild(sql);
+            ddl.getDocumentElement().appendChild(changeSet);
+        }
+    }
+
+    /**
+     * MySQL: gives the {@code TINYINT(1)} columns of the source database (one {@code table<TAB>column} per line) that
+     * type again.
+     */
+    static void setTinyint1Types(Document ddl, List<String> columnLines) {
+        Set<String> columns = new HashSet<>();
+        for (String line : columnLines) {
+            if (line.isBlank()) {
+                continue;
+            }
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 2) {
+                throw new IllegalArgumentException("Bad line in " + TINYINT1_COLUMNS_FILE + ": " + line);
+            }
+            columns.add(key(fields[0], fields[1]));
+        }
+        for (Element createTable : elements(ddl, "createTable")) {
+            for (Element column : childElements(createTable)) {
+                if (columns.contains(key(createTable.getAttribute("tableName"), column.getAttribute("name")))) {
+                    column.setAttribute("type", "TINYINT(1)");
+                }
+            }
+        }
+    }
+
+    /**
+     * Sets the update and delete rule of every foreign key to the one in the source database. Each line of
+     * {@code foreign-key-rules.tsv} is {@code table<TAB>constraint<TAB>on update<TAB>on delete}. Needed on MySQL, where
+     * the driver reports {@code NO ACTION} as {@code RESTRICT}.
+     */
+    static void applyForeignKeyRules(Document fk, List<String> ruleLines) {
+        Map<String, String[]> rules = new HashMap<>();
+        for (String line : ruleLines) {
+            if (line.isBlank()) {
+                continue;
+            }
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 4) {
+                throw new IllegalArgumentException("Bad line in " + FOREIGN_KEY_RULES_FILE + ": " + line);
+            }
+            rules.put(key(fields[0], fields[1]), fields);
+        }
+        for (Element foreignKey : elements(fk, "addForeignKeyConstraint")) {
+            String[] rule = rules.get(key(foreignKey.getAttribute("baseTableName"), foreignKey.getAttribute("constraintName")));
+            if (rule != null) {
+                foreignKey.setAttribute("onUpdate", rule[2]);
+                foreignKey.setAttribute("onDelete", rule[3]);
+            }
+        }
+    }
+
+    /**
+     * Removes the inserts into the given tables, and the changesets that are then empty.
+     */
+    static void removeRows(Document dml, Set<String> tables) {
+        for (Element changeSet : changeSets(dml)) {
+            for (Element change : childElements(changeSet)) {
+                if ("insert".equals(change.getLocalName()) && tables.contains(change.getAttribute("tableName").toLowerCase(Locale.ROOT))) {
+                    changeSet.removeChild(change);
+                }
+            }
+            if (childElements(changeSet).isEmpty()) {
+                changeSet.getParentNode().removeChild(changeSet);
             }
         }
     }
@@ -266,6 +530,23 @@ public final class AggregatedChangelogPostProcessor {
             }
         }
         return elements;
+    }
+
+    /**
+     * All elements with the given local name ({@code *} for all), anywhere in the document, as a list that stays the
+     * same while the document changes.
+     */
+    private static List<Element> elements(Document changelog, String localName) {
+        List<Element> elements = new ArrayList<>();
+        NodeList nodes = changelog.getElementsByTagNameNS(NAMESPACE, localName);
+        for (int i = 0; i < nodes.getLength(); i++) {
+            elements.add((Element) nodes.item(i));
+        }
+        return elements;
+    }
+
+    private static Element firstChild(Element parent, String localName) {
+        return childElements(parent).stream().filter(child -> localName.equals(child.getLocalName())).findFirst().orElse(null);
     }
 
     static Document parse(Path file) throws ParserConfigurationException, SAXException, IOException {

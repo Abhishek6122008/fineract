@@ -23,16 +23,21 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
+import java.util.Set;
+import java.util.TreeMap;
 import liquibase.Scope;
 import liquibase.command.CommandScope;
 import liquibase.command.core.GenerateChangelogCommandStep;
@@ -59,8 +64,8 @@ import org.springframework.jdbc.datasource.SingleConnectionDataSource;
  * {@link TenantDatabaseUpgradeService} does on a first start, and runs Liquibase {@code generateChangelog} on each:
  * once for the schema (DDL) and once for the data (DML).
  * <p>
- * The raw Liquibase output goes to {@code <output dir>/raw/<db type>/}, together with the sequence positions on
- * PostgreSQL. {@link AggregatedChangelogPostProcessor} then writes the aggregated changelogs to
+ * The raw Liquibase output goes to {@code <output dir>/raw/<db type>/}, together with the list of indexes and, on
+ * PostgreSQL, the sequence positions. {@link AggregatedChangelogPostProcessor} then writes the aggregated changelogs to
  * {@code <output dir>/<db type>/}.
  * <p>
  * Arguments: {@code <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release>}.
@@ -92,6 +97,63 @@ public final class AggregatedChangelogGenerator {
             LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
             WHERE s.schemaname = current_schema()
             ORDER BY s.sequencename
+            """;
+
+    /**
+     * The update and delete rule of every foreign key: {@code table<TAB>constraint<TAB>on update<TAB>on delete}. The
+     * MySQL driver reports {@code NO ACTION} as {@code RESTRICT}, so {@code generateChangelog} writes {@code RESTRICT}
+     * for both; the rules are read from the database itself instead.
+     */
+    static final String MYSQL_FOREIGN_KEY_RULES_SQL = """
+            SELECT table_name, constraint_name, update_rule, delete_rule
+            FROM information_schema.referential_constraints
+            WHERE constraint_schema = DATABASE()
+            ORDER BY table_name, constraint_name
+            """;
+    static final String POSTGRESQL_FOREIGN_KEY_RULES_SQL = """
+            SELECT t.relname, c.conname, rules.update_rule, rules.delete_rule
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            CROSS JOIN LATERAL (SELECT
+                CASE c.confupdtype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE'
+                    WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' END AS update_rule,
+                CASE c.confdeltype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE'
+                    WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' END AS delete_rule) rules
+            WHERE c.contype = 'f' AND c.connamespace = current_schema()::regnamespace
+            ORDER BY t.relname, c.conname
+            """;
+
+    /**
+     * Every check constraint: {@code table<TAB>constraint<TAB>CHECK (condition)}. Liquibase's open-source
+     * {@code generateChangelog} leaves them out. MySQL stores the quotes of string literals in the condition escaped
+     * ({@code \'}).
+     */
+    static final String MYSQL_CHECK_CONSTRAINTS_SQL = """
+            SELECT t.table_name, t.constraint_name, CONCAT('CHECK (', REPLACE(c.check_clause, '\\\\''', ''''), ')')
+            FROM information_schema.table_constraints t
+            JOIN information_schema.check_constraints c ON c.constraint_schema = t.constraint_schema
+                AND c.constraint_name = t.constraint_name
+            WHERE t.constraint_schema = DATABASE() AND t.constraint_type = 'CHECK'
+            ORDER BY t.table_name, t.constraint_name
+            """;
+    static final String POSTGRESQL_CHECK_CONSTRAINTS_SQL = """
+            SELECT t.relname, c.conname, pg_get_constraintdef(c.oid)
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            WHERE c.contype = 'c' AND c.connamespace = current_schema()::regnamespace
+            ORDER BY t.relname, c.conname
+            """;
+
+    /**
+     * MySQL: the {@code TINYINT(1)} columns, {@code table<TAB>column}. The driver reports them as {@code BIT} unless
+     * {@code tinyInt1isBit} is off, and then {@code generateChangelog} writes {@code TINYINT(3)}; either way the
+     * {@code (1)} is lost.
+     */
+    static final String MYSQL_TINYINT1_COLUMNS_SQL = """
+            SELECT table_name, column_name
+            FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND column_type = 'tinyint(1)'
+            ORDER BY table_name, column_name
             """;
 
     // Same default as fineract.tenant.config.rounding-mode in application.properties
@@ -135,8 +197,15 @@ public final class AggregatedChangelogGenerator {
         String release = args[5];
 
         System.setProperty("liquibase.analytics.enabled", "false");
-        try (Connection tenantStore = DriverManager.getConnection(tenantStoreUrl, username, password);
-                Connection tenant = DriverManager.getConnection(tenantUrl, username, password)) {
+        Properties connectionProperties = new Properties();
+        connectionProperties.setProperty("user", username);
+        connectionProperties.setProperty("password", password);
+        if ("mysql".equals(dbType)) {
+            // Otherwise the MySQL driver reports TINYINT(1) columns as BIT, and generateChangelog writes BIT(1)
+            connectionProperties.setProperty("tinyInt1isBit", "false");
+        }
+        try (Connection tenantStore = DriverManager.getConnection(tenantStoreUrl, connectionProperties);
+                Connection tenant = DriverManager.getConnection(tenantUrl, connectionProperties)) {
             checkEmpty(tenantStore);
             checkEmpty(tenant);
             buildTenantStore(tenantStore, dbType);
@@ -151,9 +220,93 @@ public final class AggregatedChangelogGenerator {
         Files.createDirectories(outputDir);
         generateChangelog(connection, outputDir.resolve("ddl.xml"), DDL_DIFF_TYPES);
         generateChangelog(connection, outputDir.resolve("dml.xml"), DML_DIFF_TYPES);
-        if ("postgresql".equals(dbType)) {
+        writeIndexes(connection, outputDir.resolve(AggregatedChangelogPostProcessor.INDEXES_FILE));
+        boolean postgresql = "postgresql".equals(dbType);
+        writeQueryResult(connection, postgresql ? POSTGRESQL_FOREIGN_KEY_RULES_SQL : MYSQL_FOREIGN_KEY_RULES_SQL,
+                outputDir.resolve(AggregatedChangelogPostProcessor.FOREIGN_KEY_RULES_FILE));
+        writeQueryResult(connection, postgresql ? POSTGRESQL_CHECK_CONSTRAINTS_SQL : MYSQL_CHECK_CONSTRAINTS_SQL,
+                outputDir.resolve(AggregatedChangelogPostProcessor.CHECK_CONSTRAINTS_FILE));
+        if (!postgresql) {
+            writeQueryResult(connection, MYSQL_TINYINT1_COLUMNS_SQL,
+                    outputDir.resolve(AggregatedChangelogPostProcessor.TINYINT1_COLUMNS_FILE));
+        }
+        if (postgresql) {
             writeSequencePositions(connection, outputDir.resolve(AggregatedChangelogPostProcessor.SEQUENCES_FILE));
         }
+    }
+
+    /**
+     * Writes the rows of a query, one per line, columns separated by tabs, line breaks and tabs in values replaced by
+     * spaces.
+     */
+    static void writeQueryResult(Connection connection, String sql, Path file) throws SQLException, IOException {
+        List<String> lines = new ArrayList<>();
+        try (Statement statement = connection.createStatement(); ResultSet resultSet = statement.executeQuery(sql)) {
+            int columns = resultSet.getMetaData().getColumnCount();
+            while (resultSet.next()) {
+                List<String> values = new ArrayList<>();
+                for (int i = 1; i <= columns; i++) {
+                    values.add(Objects.toString(resultSet.getString(i), "").replaceAll("[\\t\\r\\n]+", " "));
+                }
+                lines.add(String.join("\t", values));
+            }
+        }
+        Files.write(file, lines, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Writes every index of the source database except the primary keys, one per line:
+     * {@code table<TAB>index<TAB>unique<TAB>columns<TAB>filter}, columns comma separated in index order, a descending
+     * one with {@code " DESC"} after it. On both databases this includes the indexes behind unique constraints, and on
+     * MySQL the ones behind foreign keys. The post-processor uses it to keep the source names and to add back the
+     * indexes {@code generateChangelog} leaves out.
+     */
+    static void writeIndexes(Connection connection, Path file) throws SQLException, IOException {
+        DatabaseMetaData metaData = connection.getMetaData();
+        String catalog = connection.getCatalog();
+        String schema = connection.getSchema();
+        List<String> tables = new ArrayList<>();
+        try (ResultSet resultSet = metaData.getTables(catalog, schema, "%", new String[] { "TABLE" })) {
+            while (resultSet.next()) {
+                String table = resultSet.getString("TABLE_NAME");
+                if (!table.toUpperCase(Locale.ROOT).startsWith("DATABASECHANGELOG")) {
+                    tables.add(table);
+                }
+            }
+        }
+        List<String> lines = new ArrayList<>();
+        for (String table : tables) {
+            Set<String> primaryKeys = new HashSet<>();
+            try (ResultSet resultSet = metaData.getPrimaryKeys(catalog, schema, table)) {
+                while (resultSet.next()) {
+                    primaryKeys.add(resultSet.getString("PK_NAME"));
+                }
+            }
+            Map<String, Boolean> unique = new TreeMap<>();
+            Map<String, Map<Integer, String>> columns = new TreeMap<>();
+            Map<String, String> filters = new TreeMap<>();
+            try (ResultSet resultSet = metaData.getIndexInfo(catalog, schema, table, false, false)) {
+                while (resultSet.next()) {
+                    String name = resultSet.getString("INDEX_NAME");
+                    if (name == null || resultSet.getShort("TYPE") == DatabaseMetaData.tableIndexStatistic || primaryKeys.contains(name)) {
+                        continue;
+                    }
+                    String column = resultSet.getString("COLUMN_NAME");
+                    if ("D".equals(resultSet.getString("ASC_OR_DESC"))) {
+                        column += " DESC";
+                    }
+                    unique.put(name, !resultSet.getBoolean("NON_UNIQUE"));
+                    columns.computeIfAbsent(name, key -> new TreeMap<>()).put((int) resultSet.getShort("ORDINAL_POSITION"), column);
+                    filters.put(name, Objects.toString(resultSet.getString("FILTER_CONDITION"), ""));
+                }
+            }
+            for (Map.Entry<String, Boolean> index : unique.entrySet()) {
+                String name = index.getKey();
+                lines.add(String.join("\t", table, name, index.getValue().toString(), String.join(",", columns.get(name).values()),
+                        filters.get(name).replaceAll("\\s+", " ")));
+            }
+        }
+        Files.write(file, lines, StandardCharsets.UTF_8);
     }
 
     /**
