@@ -407,7 +407,20 @@ sourceSets {
         compileClasspath += sourceSets.main.output + configurations.compileClasspath
         runtimeClasspath += sourceSets.main.output + configurations.runtimeClasspath + configurations.driver
     }
+    changelogAggregationTest {
+        compileClasspath += sourceSets.changelogAggregation.output + sourceSets.changelogAggregation.compileClasspath + configurations.testCompileClasspath
+        runtimeClasspath += sourceSets.changelogAggregation.output + sourceSets.changelogAggregation.runtimeClasspath + configurations.testRuntimeClasspath
+    }
 }
+
+tasks.register('testChangelogAggregation', Test) {
+    group = 'verification'
+    description = 'Runs the unit tests of the aggregated changelog generator (no database needed).'
+    testClassesDirs = sourceSets.changelogAggregationTest.output.classesDirs
+    classpath = sourceSets.changelogAggregationTest.runtimeClasspath
+    useJUnitPlatform()
+}
+tasks.named('check') { dependsOn 'testChangelogAggregation' }
 
 tasks.register('generateAggregatedChangelogs', JavaExec) {
     group = 'liquibase'
@@ -432,6 +445,25 @@ tasks.register('generateAggregatedChangelogs', JavaExec) {
     ]
     environment 'AGGREGATION_DB_PASSWORD', (project.findProperty('aggregationPassword') ?: defaultPassword).toString()
     systemProperty 'user.timezone', 'UTC'
+    outputs.upToDateWhen { false }
+}
+
+tasks.register('postProcessAggregatedChangelogs', JavaExec) {
+    group = 'liquibase'
+    description = 'Runs only the post-processing step of generateAggregatedChangelogs again, on the raw output in build/aggregated-changelogs/raw/<db>, without a database. ' +
+            'Properties: aggregationDbType (postgresql or mysql), aggregationRelease (default 1.18.0).'
+
+    def dbType = (project.findProperty('aggregationDbType') ?: 'postgresql').toString()
+    def outputDir = layout.buildDirectory.dir('aggregated-changelogs').get().asFile
+
+    classpath = sourceSets.changelogAggregation.runtimeClasspath
+    mainClass = 'org.apache.fineract.infrastructure.core.service.migration.aggregation.AggregatedChangelogPostProcessor'
+    args = [
+        dbType,
+        new File(outputDir, "raw/${dbType}").path,
+        new File(outputDir, dbType).path,
+        (project.findProperty('aggregationRelease') ?: '1.18.0').toString()
+    ]
     outputs.upToDateWhen { false }
 }
 
