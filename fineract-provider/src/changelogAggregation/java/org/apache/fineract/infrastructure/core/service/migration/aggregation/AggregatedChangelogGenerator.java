@@ -28,6 +28,7 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -64,9 +65,9 @@ import org.springframework.jdbc.datasource.SingleConnectionDataSource;
  * {@link TenantDatabaseUpgradeService} does on a first start, and runs Liquibase {@code generateChangelog} on each:
  * once for the schema (DDL) and once for the data (DML).
  * <p>
- * The raw Liquibase output goes to {@code <output dir>/raw/<db type>/}, together with the list of indexes and, on
- * PostgreSQL, the sequence positions. {@link AggregatedChangelogPostProcessor} then writes the aggregated changelogs to
- * {@code <output dir>/<db type>/}.
+ * The raw Liquibase output goes to {@code <output dir>/raw/<db type>/}, together with the list of indexes, the time
+ * window of the build and, on PostgreSQL, the sequence positions. {@link AggregatedChangelogPostProcessor} then writes
+ * the aggregated changelogs to {@code <output dir>/<db type>/}.
  * <p>
  * Arguments:
  * {@code <postgresql|mysql> <tenant store jdbc url> <tenant jdbc url> <username> <output dir> <release> <previous release|none>}.
@@ -211,16 +212,21 @@ public final class AggregatedChangelogGenerator {
                 Connection tenant = DriverManager.getConnection(tenantUrl, connectionProperties)) {
             checkEmpty(tenantStore);
             checkEmpty(tenant);
+            LocalDateTime tenantStoreStart = databaseTime(tenantStore);
             buildTenantStore(tenantStore, dbType);
-            generateDdlAndDml(tenantStore, dbType, rawDir.resolve("tenant-store"));
+            generateDdlAndDml(tenantStore, dbType, rawDir.resolve("tenant-store"), tenantStoreStart, databaseTime(tenantStore));
+            LocalDateTime tenantStart = databaseTime(tenant);
             buildTenantDatabase(tenant, dbType);
-            generateDdlAndDml(tenant, dbType, rawDir.resolve("tenant"));
+            generateDdlAndDml(tenant, dbType, rawDir.resolve("tenant"), tenantStart, databaseTime(tenant));
         }
         AggregatedChangelogPostProcessor.process(dbType, rawDir, outputDir, release, previousRelease);
     }
 
-    private static void generateDdlAndDml(Connection connection, String dbType, Path outputDir) throws Exception {
+    private static void generateDdlAndDml(Connection connection, String dbType, Path outputDir, LocalDateTime buildStart,
+            LocalDateTime buildEnd) throws Exception {
         Files.createDirectories(outputDir);
+        Files.write(outputDir.resolve(AggregatedChangelogPostProcessor.BUILD_WINDOW_FILE), List.of(buildStart + "\t" + buildEnd),
+                StandardCharsets.UTF_8);
         generateChangelog(connection, outputDir.resolve("ddl.xml"), DDL_DIFF_TYPES);
         generateChangelog(connection, outputDir.resolve("dml.xml"), DML_DIFF_TYPES);
         writeIndexes(connection, outputDir.resolve(AggregatedChangelogPostProcessor.INDEXES_FILE));
@@ -235,6 +241,19 @@ public final class AggregatedChangelogGenerator {
         }
         if (postgresql) {
             writeSequencePositions(connection, outputDir.resolve(AggregatedChangelogPostProcessor.SEQUENCES_FILE));
+        }
+    }
+
+    /**
+     * The current time of the database, as the database writes it into a {@code TIMESTAMP} or {@code DATETIME} column
+     * on this connection. The time before and after the build of the source database is written to
+     * {@code build-window.tsv}, so the post-processor can find the values the changelogs set to the time of the
+     * install.
+     */
+    static LocalDateTime databaseTime(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement(); ResultSet resultSet = statement.executeQuery("SELECT LOCALTIMESTAMP")) {
+            resultSet.next();
+            return resultSet.getObject(1, LocalDateTime.class);
         }
     }
 

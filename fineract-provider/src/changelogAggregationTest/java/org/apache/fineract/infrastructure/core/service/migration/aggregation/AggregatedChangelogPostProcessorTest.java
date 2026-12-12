@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -313,6 +314,62 @@ class AggregatedChangelogPostProcessorTest {
 
         assertThat(column(ddl, "parent_id").getAttribute("type")).isEqualTo("TINYINT(1)");
         assertThat(column(ddl, "id").getAttribute("type")).isEqualTo("BIGINT");
+    }
+
+    private static final String INSTALL_TIME_DML = HEADER + """
+                <changeSet author="someone" id="1">
+                    <insert tableName="job">
+                        <column name="id" valueNumeric="1"/>
+                        <column name="create_time" valueDate="2026-12-11T20:14:33.765324"/>
+                        <column name="previous_run_start_time" valueDate="2013-09-23T00:00:00"/>
+                    </insert>
+                    <insert tableName="job">
+                        <column name="id" valueNumeric="2"/>
+                        <column name="create_time" value="2026-12-11T20:15:01"/>
+                        <column name="previous_run_start_time" value="2026-12-11T20:15:03"/>
+                    </insert>
+                    <insert tableName="m_appuser">
+                        <column name="id" valueNumeric="1"/>
+                        <column name="last_time_password_updated" valueDate="2026-12-11"/>
+                        <column name="firstname" value="2026-12-12"/>
+                    </insert>
+                </changeSet>
+            </databaseChangeLog>
+            """;
+
+    @Test
+    void givesInstallTimeValuesTheirFunctionBack() throws Exception {
+        Document dml = parse(INSTALL_TIME_DML);
+
+        AggregatedChangelogPostProcessor.restoreInstallTimeValues(dml, "postgresql",
+                List.of("2026-12-11T20:14:30.123456\t2026-12-11T20:15:01.500"));
+
+        NodeList columns = dml.getElementsByTagNameNS(AggregatedChangelogPostProcessor.NAMESPACE, "column");
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < columns.getLength(); i++) {
+            Element column = (Element) columns.item(i);
+            String attribute = List.of("valueNumeric", "valueComputed", "valueDate", "value").stream().filter(column::hasAttribute)
+                    .findFirst().orElseThrow();
+            values.add(attribute + "=" + column.getAttribute(attribute));
+        }
+        // in the window (whole seconds): back to the function; before it, or after the end second: kept
+        assertThat(values).containsExactly("valueNumeric=1", "valueComputed=NOW()", "valueDate=2013-09-23T00:00:00", "valueNumeric=2",
+                "valueComputed=NOW()", "value=2026-12-11T20:15:03", "valueNumeric=1", "valueComputed=CURRENT_DATE", "value=2026-12-12");
+    }
+
+    @Test
+    void usesTheMysqlDateFunctionAndLeavesValuesWithoutAWindowAlone() throws Exception {
+        Document dml = parse(INSTALL_TIME_DML);
+        AggregatedChangelogPostProcessor.restoreInstallTimeValues(dml, "mysql", List.of("2026-12-11T20:14:30\t2026-12-12T00:00:01"));
+        assertThat(column(dml, "last_time_password_updated").getAttribute("valueComputed")).isEqualTo("CURDATE()");
+        assertThat(column(dml, "firstname").getAttribute("valueComputed")).isEqualTo("CURDATE()");
+
+        Document untouched = parse(INSTALL_TIME_DML);
+        AggregatedChangelogPostProcessor.restoreInstallTimeValues(untouched, "mysql", List.of());
+        assertThat(column(untouched, "last_time_password_updated").getAttribute("valueDate")).isEqualTo("2026-12-11");
+
+        assertThatThrownBy(() -> AggregatedChangelogPostProcessor.restoreInstallTimeValues(parse(INSTALL_TIME_DML), "mysql",
+                List.of("2026-12-11T20:14:30"))).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

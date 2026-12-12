@@ -24,6 +24,9 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -66,6 +69,8 @@ import org.xml.sax.SAXException;
  * delete rules of the source database</li>
  * <li>the tenant store rows that depend on runtime properties are left out (see
  * {@link #RUNTIME_TENANT_STORE_TABLES})</li>
+ * <li>values that the changelogs set to the time of the install ({@code ${current_datetime}}, {@code ${current_date}})
+ * get that function back instead of the time the source database was built, see {@link #restoreInstallTimeValues}</li>
  * <li>the rows of each table are sorted, so a regenerated file only differs where the data differs</li>
  * <li>PostgreSQL: {@code dml.xml} ends with a changeset that moves every sequence to its position in the source
  * database (from the {@code sequences.tsv} the generator writes), because inserts with explicit ids don't move
@@ -87,6 +92,7 @@ public final class AggregatedChangelogPostProcessor {
     static final String FOREIGN_KEY_RULES_FILE = "foreign-key-rules.tsv";
     static final String CHECK_CONSTRAINTS_FILE = "check-constraints.tsv";
     static final String TINYINT1_COLUMNS_FILE = "tinyint1-columns.tsv";
+    static final String BUILD_WINDOW_FILE = "build-window.tsv";
     /** Value of the previous release argument that leaves the preconditions out. */
     static final String NO_PREVIOUS_RELEASE = "none";
 
@@ -101,6 +107,8 @@ public final class AggregatedChangelogPostProcessor {
     private static final Pattern POSTGRESQL_NULL_DEFAULT = Pattern.compile("(?i)NULL::[a-z ]+");
     private static final Pattern MYSQL_DEFAULT_WITHOUT_PARENTHESES = Pattern
             .compile("(?i)(CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP)(\\(\\d*\\))?");
+    private static final Pattern DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
+    private static final Pattern DATE_TIME = Pattern.compile("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?");
     private static final String LICENSE = """
 
                 Licensed to the Apache Software Foundation (ASF) under one
@@ -163,6 +171,7 @@ public final class AggregatedChangelogPostProcessor {
             if ("tenant-store".equals(database)) {
                 removeRows(dml, RUNTIME_TENANT_STORE_TABLES);
             }
+            restoreInstallTimeValues(dml, dbType, readSourceFile(raw, BUILD_WINDOW_FILE));
             sortRows(dml);
             if ("postgresql".equals(dbType)) {
                 addSetvalChangeSet(dml, readSourceFile(raw, SEQUENCES_FILE));
@@ -444,6 +453,50 @@ public final class AggregatedChangelogPostProcessor {
             }
             if (childElements(changeSet).isEmpty()) {
                 changeSet.getParentNode().removeChild(changeSet);
+            }
+        }
+    }
+
+    /**
+     * Gives the values that the changelogs set to the time of the install their function back. Some rows are inserted
+     * with {@code ${current_datetime}} or {@code ${current_date}} (for example {@code job.create_time} and
+     * {@code m_appuser.last_time_password_updated}), and {@code generateChangelog} writes them as the time the source
+     * database was built. Every insert value in the build window ({@code build-window.tsv}: {@code start<TAB>end}, in
+     * database time, as written by the generator) becomes {@code NOW()} again, and a date between the start and the end
+     * date becomes {@code CURRENT_DATE} ({@code CURDATE()} on MySQL), the same functions as the
+     * {@code current_datetime} and {@code current_date} properties of {@code db.changelog-master.xml}. Without the
+     * window file the values stay as they are.
+     */
+    static void restoreInstallTimeValues(Document dml, String dbType, List<String> windowLines) {
+        List<String> lines = windowLines.stream().filter(line -> !line.isBlank()).toList();
+        if (lines.isEmpty()) {
+            return;
+        }
+        String[] window = lines.get(0).split("\t", -1);
+        if (lines.size() != 1 || window.length != 2) {
+            throw new IllegalArgumentException("Bad " + BUILD_WINDOW_FILE + ": " + lines);
+        }
+        // MySQL keeps whole seconds, so the window is widened to whole seconds
+        LocalDateTime start = LocalDateTime.parse(window[0]).truncatedTo(ChronoUnit.SECONDS);
+        LocalDateTime end = LocalDateTime.parse(window[1]).truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+        String currentDate = "postgresql".equals(dbType) ? "CURRENT_DATE" : "CURDATE()";
+        for (Element insert : elements(dml, "insert")) {
+            for (Element column : childElements(insert)) {
+                for (String attribute : List.of("valueDate", "value")) {
+                    String value = column.getAttribute(attribute);
+                    String function = null;
+                    if (DATE_TIME.matcher(value).matches()) {
+                        LocalDateTime time = LocalDateTime.parse(value);
+                        function = time.isBefore(start) || time.isAfter(end) ? null : "NOW()";
+                    } else if (DATE.matcher(value).matches()) {
+                        LocalDate date = LocalDate.parse(value);
+                        function = date.isBefore(start.toLocalDate()) || date.isAfter(end.toLocalDate()) ? null : currentDate;
+                    }
+                    if (function != null) {
+                        column.removeAttribute(attribute);
+                        column.setAttribute("valueComputed", function);
+                    }
+                }
             }
         }
     }
