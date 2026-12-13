@@ -507,6 +507,42 @@ tasks.register('copyAggregatedChangelogs', Copy) {
     }
 }
 
+tasks.register('installAggregatedChangelogs', JavaExec) {
+    group = 'liquibase'
+    description = 'Installs a fresh tenant store and tenant database from the aggregated changelogs only (ddl, dml, default-tenant, fk), ' +
+            'for the CI check that compares them with a database built through the standalone changelogs. ' +
+            'Properties: aggregationDbType (postgresql or mysql: the variant to install), aggregationTenantStoreJdbcUrl, aggregationJdbcUrl (tenant), ' +
+            'aggregationUsername, aggregationPassword, aggregationInstallFrom (sources, the default: src/main/resources/db/changelog/<db>/aggregated; ' +
+            'build: build/aggregated-changelogs). The tenant store parameters come from the FINERACT_DEFAULT_TENANTDB_* environment variables, ' +
+            'with the application.properties defaults. Both databases must exist and be empty.'
+
+    def dbType = (project.findProperty('aggregationDbType') ?: 'postgresql').toString()
+    def defaultUrl = dbType == 'mysql' ? 'jdbc:mysql://localhost:3306/fineract_aggregation' : 'jdbc:postgresql://localhost:5432/fineract_aggregation'
+    def defaultUsername = dbType == 'mysql' ? project.ext.mysqlUser : project.ext.pgUser
+    def defaultPassword = dbType == 'mysql' ? project.ext.mysqlPassword : project.ext.pgPassword
+    def changelogDir = layout.projectDirectory.dir('src/main/resources/db/changelog').asFile
+    def installFrom = (project.findProperty('aggregationInstallFrom') ?: 'sources').toString()
+    def dirOf = { String database ->
+        installFrom == 'build'
+                ? layout.buildDirectory.dir("aggregated-changelogs/${dbType}/${database}").get().asFile.path
+                : new File(changelogDir, "${database}/aggregated/${dbType}").path
+    }
+
+    classpath = sourceSets.changelogAggregation.runtimeClasspath
+    mainClass = 'org.apache.fineract.infrastructure.core.service.migration.aggregation.AggregatedChangelogInstaller'
+    args = [
+        (project.findProperty('aggregationTenantStoreJdbcUrl') ?: defaultUrl + '_tenants').toString(),
+        (project.findProperty('aggregationJdbcUrl') ?: defaultUrl).toString(),
+        (project.findProperty('aggregationUsername') ?: defaultUsername).toString(),
+        dirOf('tenant-store'),
+        dirOf('tenant'),
+        new File(changelogDir, 'tenant-store/aggregated/default-tenant.xml').path
+    ]
+    environment 'AGGREGATION_DB_PASSWORD', (project.findProperty('aggregationPassword') ?: defaultPassword).toString()
+    systemProperty 'user.timezone', 'UTC'
+    outputs.upToDateWhen { false }
+}
+
 tasks.register('archiveReleaseChangelogs', JavaExec) {
     group = 'liquibase'
     description = 'Moves the standalone changelogs that shipped in a release to the archive and removes their includes from the master changelogs, ' +
