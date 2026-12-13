@@ -1,0 +1,203 @@
+name: Verify Liquibase Aggregated Changelogs
+
+# A fresh install from the aggregated changelogs (tenant and tenant store, ddl + dml + fk) must give the same schema
+# and data as a fresh install through the standalone changelogs of the release they were generated from.
+#   A: the release's own backend, started once in liquibase-only mode (db.changelog-master.xml of the release tag).
+#   B: installAggregatedChangelogs from this checkout (only the aggregated files, nothing else).
+# Then scripts/compare-liquibase-aggregated-databases.sh compares tables, columns, indexes and constraints by name,
+# foreign keys, check constraints, row counts, PostgreSQL sequence positions and MySQL AUTO_INCREMENT values, and every
+# row of every table. Only the differences in .github/liquibase-aggregated-known-differences.txt are allowed.
+# The MySQL variant is checked on MySQL and on MariaDB.
+
+on:
+  workflow_call:
+    inputs:
+      release-ref:
+        description: 'Git ref of the release the aggregated changelogs were generated from. Default: the release whose marker their preconditions check.'
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      release-ref:
+        description: 'Git ref of the release the aggregated changelogs were generated from. Default: the release whose marker their preconditions check.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  aggregated-diff:
+    name: Aggregated changelogs diff (${{ matrix.engine }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: postgresql
+            variant: postgresql
+            image: postgres:18.3
+            driver: org.postgresql.Driver
+            jdbc: jdbc:postgresql://localhost:5432
+            port: '5432'
+            password: postgres
+          - engine: mysql
+            variant: mysql
+            image: mysql:8.4
+            driver: com.mysql.cj.jdbc.Driver
+            jdbc: jdbc:mysql://localhost:3306
+            port: '3306'
+            password: mysql
+          - engine: mariadb
+            variant: mysql
+            image: mariadb:12.2
+            driver: org.mariadb.jdbc.Driver
+            jdbc: jdbc:mariadb://localhost:3306
+            port: '3306'
+            password: mysql
+
+    env:
+      TZ: Asia/Kolkata
+      ENGINE: ${{ matrix.engine }}
+      VARIANT: ${{ matrix.variant }}
+      DB_IMAGE: ${{ matrix.image }}
+      DB_CONTAINER: aggregated-diff-db
+      DB_USER: root
+      DB_PASSWORD: ${{ matrix.password }}
+      JDBC_DRIVER: ${{ matrix.driver }}
+      JDBC_BASE_URL: ${{ matrix.jdbc }}
+      RELEASE_REF_INPUT: ${{ inputs.release-ref }}
+      # The default tenant row: the same for A (the backend reads these) and B (installAggregatedChangelogs reads them)
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: localhost
+      FINERACT_DEFAULT_TENANTDB_PORT: ${{ matrix.port }}
+      FINERACT_DEFAULT_TENANTDB_UID: root
+      FINERACT_DEFAULT_TENANTDB_PWD: ${{ matrix.password }}
+      FINERACT_DEFAULT_TENANTDB_NAME: fineract_default
+      FINERACT_DEFAULT_TENANTDB_TIMEZONE: Asia/Kolkata
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Find the release of the aggregated changelogs
+        id: release
+        run: |
+          ddl=fineract-provider/src/main/resources/db/changelog/tenant/aggregated/$VARIANT/ddl.xml
+          if [[ ! -f "$ddl" ]]; then
+            echo "::notice::No aggregated changelogs in this checkout ($ddl), nothing to compare."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ref=$RELEASE_REF_INPUT
+          if [[ -z "$ref" ]]; then
+            # The aggregated changesets are skipped on databases that have the marker of the release they replace.
+            ref=$(grep -o '<changeSetExecuted [^>]*id="release-[^"]*"' "$ddl" | head -n 1 | sed 's/.*id="release-//; s/"$//')
+          fi
+          if [[ -z "$ref" ]] || ! git rev-parse --verify --quiet "$ref^{commit}" > /dev/null; then
+            echo "::error::Release ref '$ref' not found. Pass release-ref, or push the release tag."
+            exit 1
+          fi
+          echo "Release: $ref ($(git rev-parse "$ref^{commit}"))"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the release
+        if: steps.release.outputs.skip == 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ steps.release.outputs.ref }}
+          path: release
+
+      - name: Set up JDK 25
+        if: steps.release.outputs.skip == 'false'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '25'
+          distribution: 'zulu'
+
+      - name: Setup Gradle and Validate Wrapper
+        if: steps.release.outputs.skip == 'false'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          validate-wrappers: true
+
+      - name: Apply Gradle memory budget
+        if: steps.release.outputs.skip == 'false'
+        uses: $/.github/actions/gradle-memory-budget
+        with:
+          max-heap: '3g'
+          workers-max: '2'
+
+      - name: Start the database
+        if: steps.release.outputs.skip == 'false'
+        run: |
+          if [[ "$ENGINE" == postgresql ]]; then
+            docker run -d --name "$DB_CONTAINER" -p 5432:5432 -e POSTGRES_USER="$DB_USER" -e POSTGRES_PASSWORD="$DB_PASSWORD" "$DB_IMAGE"
+            until docker exec "$DB_CONTAINER" pg_isready -q -U "$DB_USER" -d postgres; do sleep 2; done
+            for db in fineract_tenants fineract_default aggregated_tenants aggregated_default; do
+              docker exec "$DB_CONTAINER" psql -q -U "$DB_USER" -d postgres -c "CREATE DATABASE $db"
+            done
+          else
+            # The same server collation as the other MySQL and MariaDB jobs (config/docker)
+            options=(-v "$PWD/config/docker/mysql/conf.d/server_collation.cnf:/etc/mysql/conf.d/server_collation.cnf:ro")
+            client=mysql
+            if [[ "$ENGINE" == mariadb ]]; then
+              options+=(-v "$PWD/config/docker/mariadb/conf.d/mariadb_compat.cnf:/etc/mysql/conf.d/mariadb_compat.cnf:ro")
+              client=mariadb
+            fi
+            docker run -d --name "$DB_CONTAINER" -p 3306:3306 -e MYSQL_ROOT_PASSWORD="$DB_PASSWORD" "${options[@]}" "$DB_IMAGE"
+            until docker exec -e MYSQL_PWD="$DB_PASSWORD" "$DB_CONTAINER" "$client" -u"$DB_USER" -h 127.0.0.1 -e 'SELECT 1' > /dev/null 2>&1; do sleep 2; done
+            docker exec -e MYSQL_PWD="$DB_PASSWORD" "$DB_CONTAINER" "$client" -u"$DB_USER" -h 127.0.0.1 \
+              -e 'CREATE DATABASE fineract_tenants; CREATE DATABASE fineract_default; CREATE DATABASE aggregated_tenants; CREATE DATABASE aggregated_default;'
+          fi
+
+      - name: Build database A through the release changelogs
+        if: steps.release.outputs.skip == 'false'
+        working-directory: release
+        env:
+          SPRING_PROFILES_ACTIVE: liquibase-only
+          FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: ${{ matrix.driver }}
+          FINERACT_HIKARI_USERNAME: root
+          FINERACT_HIKARI_PASSWORD: ${{ matrix.password }}
+        run: |
+          export FINERACT_HIKARI_JDBC_URL="$JDBC_BASE_URL/fineract_tenants"
+          ./gradlew --no-daemon :fineract-provider:bootRun -x buildJavaSdk
+
+      - name: Build database B from the aggregated changelogs only
+        if: steps.release.outputs.skip == 'false'
+        run: |
+          ./gradlew --no-daemon :fineract-provider:installAggregatedChangelogs \
+            -PaggregationDbType="$VARIANT" \
+            -PaggregationTenantStoreJdbcUrl="$JDBC_BASE_URL/aggregated_tenants" \
+            -PaggregationJdbcUrl="$JDBC_BASE_URL/aggregated_default" \
+            -PaggregationUsername="$DB_USER" \
+            -PaggregationPassword="$DB_PASSWORD"
+
+      - name: Compare A and B
+        if: steps.release.outputs.skip == 'false'
+        run: |
+          status=0
+          scripts/compare-liquibase-aggregated-databases.sh "$ENGINE" "$DB_CONTAINER" tenant-store fineract_tenants aggregated_tenants \
+            build/aggregated-diff .github/liquibase-aggregated-known-differences.txt || status=1
+          scripts/compare-liquibase-aggregated-databases.sh "$ENGINE" "$DB_CONTAINER" tenant fineract_default aggregated_default \
+            build/aggregated-diff .github/liquibase-aggregated-known-differences.txt || status=1
+          exit $status
+
+      - name: Upload the dumps and differences
+        if: failure() && steps.release.outputs.skip == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: liquibase-aggregated-diff-${{ matrix.engine }}-attempt-${{ github.run_attempt }}
+          path: build/aggregated-diff
+          retention-days: 7
+
+      - name: Stop the database
+        if: always()
+        run: docker rm -f "$DB_CONTAINER" || true
