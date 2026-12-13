@@ -101,8 +101,16 @@ public final class AggregatedChangelogInstaller {
             AggregatedChangelogGenerator.checkEmpty(tenantStore);
             AggregatedChangelogGenerator.checkEmpty(tenant);
             install(tenantStore, tenantStoreChangelogs, tenantParameters(System.getenv()));
-            install(tenant, tenantChangelogs, AggregatedChangelogGenerator.TENANT_CHANGELOG_PARAMETERS);
+            install(tenant, tenantChangelogs, tenantDatabaseParameters(System.getenv()));
         }
+    }
+
+    /**
+     * The tenant changelog parameters, as the backend passes them: {@code fineract.tenant.rounding-mode} is
+     * {@code FINERACT_CONFIG_ROUNDING_MODE}, default 6 (application.properties).
+     */
+    static Map<String, String> tenantDatabaseParameters(Map<String, String> environment) {
+        return Map.of("fineract.tenant.rounding-mode", environment.getOrDefault("FINERACT_CONFIG_ROUNDING_MODE", "6"));
     }
 
     /**

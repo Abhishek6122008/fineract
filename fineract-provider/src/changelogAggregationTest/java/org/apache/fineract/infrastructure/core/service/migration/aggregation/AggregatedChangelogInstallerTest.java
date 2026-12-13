@@ -66,4 +66,14 @@ class AggregatedChangelogInstallerTest {
         assertThat(AggregatedChangelogInstaller.TENANT_PARAMETER_ENVIRONMENT.keySet())
                 .containsExactlyInAnyOrderElementsOf(AggregatedChangelogGenerator.TENANT_STORE_CHANGELOG_PARAMETERS.keySet());
     }
+
+    @Test
+    void passesTheRoundingModeAsTheBackendDoes() {
+        assertThat(AggregatedChangelogInstaller.tenantDatabaseParameters(Map.of()))
+                .containsExactly(Map.entry("fineract.tenant.rounding-mode", "6"));
+        assertThat(AggregatedChangelogInstaller.tenantDatabaseParameters(Map.of("FINERACT_CONFIG_ROUNDING_MODE", "4")))
+                .containsEntry("fineract.tenant.rounding-mode", "4");
+        assertThat(AggregatedChangelogInstaller.tenantDatabaseParameters(Map.of()).keySet())
+                .isEqualTo(AggregatedChangelogPostProcessor.TENANT_CHANGELOG_PARAMETER_PLACEHOLDERS.keySet());
+    }
 }
