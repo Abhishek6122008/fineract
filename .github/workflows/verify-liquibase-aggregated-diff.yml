@@ -27,8 +27,57 @@ permissions:
   contents: read
 
 jobs:
+  detect-changes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Runs on a manual start, and on pull requests and pushes that touch the aggregated changelogs, the archived
+      # standalone changelogs, or the code and lists this check uses.
+      - name: Detect aggregated changelog changes
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            git fetch origin "$BASE_REF" --no-tags
+            range="$(git merge-base "origin/$BASE_REF" HEAD)..HEAD"
+          elif [[ "$EVENT_NAME" == push && -n "$PUSH_BEFORE" ]] && git rev-parse --verify --quiet "$PUSH_BEFORE^{commit}" > /dev/null; then
+            range="$PUSH_BEFORE..HEAD"
+          else
+            echo "Event $EVENT_NAME: running the check."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changes=$(git diff --name-only "$range" -- \
+            ':(glob)**/db/changelog/**/aggregated/**' \
+            ':(glob)**/src/archive/**' \
+            'fineract-provider/src/changelogAggregation' \
+            'scripts/compare-liquibase-aggregated-databases.sh' \
+            '.github/liquibase-aggregated-known-differences.txt' \
+            '.github/workflows/verify-liquibase-aggregated-diff.yml')
+          if [[ -n "$changes" ]]; then
+            echo "Aggregated changelog changes in $range:"
+            echo "$changes"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No aggregated changelog changes in $range."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   aggregated-diff:
     name: Aggregated changelogs diff (${{ matrix.engine }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 90
 

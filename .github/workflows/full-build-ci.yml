@@ -171,6 +171,10 @@ jobs:
     secrets:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
 
+  run-liquibase-aggregated-diff:
+    needs: build-core
+    uses: $/.github/workflows/verify-liquibase-aggregated-diff.yml
+
   run-liquibase-ddl-safety:
     needs: build-core
     uses: $/.github/workflows/verify-liquibase-ddl-safety.yml
