@@ -45,6 +45,19 @@ class AggregatedChangelogInstallerTest {
     }
 
     @Test
+    void runningAgainMayNotRunAnyChangeSet() {
+        AggregatedChangelogInstaller.checkNothingRan("tenant", 1500, 1500);
+        assertThatThrownBy(() -> AggregatedChangelogInstaller.checkNothingRan("tenant", 1500, 1502))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ran 2 changesets on the tenant database");
+    }
+
+    @Test
+    void refusesAnUnknownLastArgument() {
+        assertThatThrownBy(() -> AggregatedChangelogInstaller.main(new String[] { "a", "b", "c", "d", "e", "f", "twice" }))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("[again]");
+    }
+
+    @Test
     void refusesAMissingChangelog() throws IOException {
         Files.writeString(dir.resolve("ddl.xml"), "<databaseChangeLog/>");
         Files.writeString(dir.resolve("dml.xml"), "<databaseChangeLog/>");

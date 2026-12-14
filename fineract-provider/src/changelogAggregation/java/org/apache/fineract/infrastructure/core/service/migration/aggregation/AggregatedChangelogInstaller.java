@@ -22,6 +22,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -52,11 +55,17 @@ import liquibase.resource.DirectoryResourceAccessor;
  * <tenant changelog dir> <default tenant changelog>}. Each changelog dir holds {@code ddl.xml}, {@code dml.xml} and
  * {@code fk.xml}. The password is read from the {@code AGGREGATION_DB_PASSWORD} environment variable. Both databases
  * must be empty.
+ * <p>
+ * With a seventh argument {@code again}, it runs the same changelogs once more on the databases it installed, like a
+ * restart of the backend: Liquibase checks every checksum, and no changeset may run. Started with other tenant
+ * settings, this shows that a changed property does not stop the next start.
  */
 public final class AggregatedChangelogInstaller {
 
     static final List<String> FILES_BEFORE_DEFAULT_TENANT = List.of("ddl.xml", "dml.xml");
     static final String FOREIGN_KEYS_FILE = "fk.xml";
+    /** Last argument that runs the changelogs again on the installed databases. */
+    static final String AGAIN = "again";
 
     /**
      * Environment variable of the application (see application.properties) for each tenant store changelog parameter.
@@ -81,10 +90,11 @@ public final class AggregatedChangelogInstaller {
     private AggregatedChangelogInstaller() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 6) {
+        if (args.length != 6 && !(args.length == 7 && AGAIN.equals(args[6]))) {
             throw new IllegalArgumentException("Usage: AggregatedChangelogInstaller <tenant store jdbc url> <tenant jdbc url> <username> "
-                    + "<tenant store changelog dir> <tenant changelog dir> <default tenant changelog>");
+                    + "<tenant store changelog dir> <tenant changelog dir> <default tenant changelog> [" + AGAIN + "]");
         }
+        boolean again = args.length == 7;
         Path tenantStoreDir = Path.of(args[3]);
         Path tenantDir = Path.of(args[4]);
         Path defaultTenant = Path.of(args[5]);
@@ -98,10 +108,18 @@ public final class AggregatedChangelogInstaller {
         AggregatedChangelogGenerator.initPasswordEncryptionTasks();
         try (Connection tenantStore = DriverManager.getConnection(args[0], connectionProperties);
                 Connection tenant = DriverManager.getConnection(args[1], connectionProperties)) {
-            AggregatedChangelogGenerator.checkEmpty(tenantStore);
-            AggregatedChangelogGenerator.checkEmpty(tenant);
+            if (!again) {
+                AggregatedChangelogGenerator.checkEmpty(tenantStore);
+                AggregatedChangelogGenerator.checkEmpty(tenant);
+            }
+            long tenantStoreChangeSets = again ? ranChangeSets(tenantStore) : 0;
+            long tenantChangeSets = again ? ranChangeSets(tenant) : 0;
             install(tenantStore, tenantStoreChangelogs, tenantParameters(System.getenv()));
             install(tenant, tenantChangelogs, tenantDatabaseParameters(System.getenv()));
+            if (again) {
+                checkNothingRan("tenant store", tenantStoreChangeSets, ranChangeSets(tenantStore));
+                checkNothingRan("tenant", tenantChangeSets, ranChangeSets(tenant));
+            }
         }
     }
 
@@ -144,6 +162,37 @@ public final class AggregatedChangelogInstaller {
             }
         });
         return parameters;
+    }
+
+    /**
+     * The number of rows in {@code DATABASECHANGELOG}, which Liquibase creates in upper case on MySQL and MariaDB and
+     * in lower case on PostgreSQL.
+     */
+    private static long ranChangeSets(Connection connection) throws SQLException {
+        String table = null;
+        try (ResultSet tables = connection.getMetaData().getTables(connection.getCatalog(), connection.getSchema(), "%",
+                new String[] { "TABLE" })) {
+            while (tables.next()) {
+                if ("databasechangelog".equalsIgnoreCase(tables.getString("TABLE_NAME"))) {
+                    table = tables.getString("TABLE_NAME");
+                }
+            }
+        }
+        if (table == null) {
+            throw new IllegalStateException("No DATABASECHANGELOG table: install the aggregated changelogs before running them " + AGAIN);
+        }
+        try (Statement statement = connection.createStatement();
+                ResultSet count = statement.executeQuery("SELECT COUNT(*) FROM " + table)) {
+            count.next();
+            return count.getLong(1);
+        }
+    }
+
+    static void checkNothingRan(String database, long before, long after) {
+        if (before != after) {
+            throw new IllegalStateException("Running the aggregated changelogs again ran " + (after - before) + " changesets on the "
+                    + database + " database; expected none");
+        }
     }
 
     private static void install(Connection connection, List<Path> changelogs, Map<String, String> parameters) throws Exception {
