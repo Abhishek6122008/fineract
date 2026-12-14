@@ -140,6 +140,8 @@ The foreign keys come after the data, so the data can be inserted in any order. 
 
 The tenant store rows of the default tenant (`tenants` and `tenant_server_connections`) are the one exception to "generated". They come from the `fineract.tenant.*` properties and the passwords are encrypted with the master password at install time, so they cannot be copied from the source database. `default-tenant.xml` inserts them from those properties and runs the same encryption as the standalone tenant store changelogs. It is the only hand-kept aggregated file; change it only when the standalone tenant store changelogs that it replaces change.
 
+A few aggregated changesets use a changelog parameter: the ones in `default-tenant.xml`, and in the tenant `dml.xml` the `rounding-mode` row of `c_configuration` (`${fineract.tenant.rounding-mode}`), which the generator moves to a changeset of its own. Liquibase computes a checksum with the parameter value in it, and unlike most of the standalone changesets they replace (which only run in the `initial_switch` run) the aggregated changesets are checked on every start. So these changesets have `<validCheckSum>ANY</validCheckSum>`; otherwise a changed property, such as a new tenant description or rounding mode, would stop the next start with a checksum error. The other changesets keep their normal checksum.
+
 Every aggregated changeset has a precondition on the marker of the previous release. For 1.18.0, in the tenant database (the tenant store files name `db/changelog/tenant-store/release-markers.xml`):
 
 [source,xml]
