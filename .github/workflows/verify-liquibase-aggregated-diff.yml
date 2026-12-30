@@ -47,10 +47,15 @@ jobs:
       - name: Detect aggregated changelog changes
         id: check
         env:
+          RELEASE_REF_INPUT: ${{ inputs.release-ref }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
+          if [[ -n "$RELEASE_REF_INPUT" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ "$EVENT_NAME" == pull_request ]]; then
             git fetch origin "$BASE_REF" --no-tags
             range="$(git merge-base "origin/$BASE_REF" HEAD)..HEAD"
