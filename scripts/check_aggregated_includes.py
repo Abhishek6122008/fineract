@@ -33,8 +33,7 @@ def check(root):
             continue
         path = node.get("file", node.get("path", ""))
         if node.get("relativeToChangelogFile") != "true":
-            path = "/" + path.lstrip("/")
-            path = path.removeprefix("/db/changelog/")
+            path = ("/" + path.lstrip("/")).removeprefix("/db/changelog/")
         includes.append((path, node))
 
     markers = [f"{db}/release-markers.xml" for db in CONTEXTS]
@@ -52,7 +51,7 @@ def check(root):
                 if node.get("ignore") == "true" or not (root / path).is_file():
                     raise ValueError(f"Missing or ignored include: {path}")
                 paths.append(path)
-            elif path.startswith(db + "/") and "initial-switch-" not in path:
+            elif path.startswith(db + "/") and path != f"{db}/initial-switch-changelog-{db}.xml":
                 paths.append("standalone")
 
         for engine in ENGINES:
