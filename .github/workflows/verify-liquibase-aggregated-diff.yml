@@ -66,6 +66,8 @@ jobs:
             ':(glob)**/src/archive/**' \
             ':(glob)**/db/changelog/*/guard.xml' \
             ':(glob)**/0301_add_client_text_search_trigram_indexes.xml' \
+            'fineract-provider/src/main/resources/db/changelog/db.changelog-master.xml' \
+            'scripts/check_aggregated_includes.py' \
             'fineract-provider/build.gradle' \
             'fineract-provider/src/changelogAggregation' \
             'scripts/compare-liquibase-aggregated-databases.sh' \
@@ -169,6 +171,10 @@ jobs:
           echo "ref=$commit" >> "$GITHUB_OUTPUT"
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
+      - name: Check the generated includes in db.changelog-master.xml
+        if: steps.release.outputs.skip == 'false'
+        run: python3 scripts/check_aggregated_includes.py
+
       - name: Checkout the release
         if: steps.release.outputs.skip == 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,7 +198,7 @@ jobs:
 
       - name: Apply Gradle memory budget
         if: steps.release.outputs.skip == 'false'
-        uses: $/.github/actions/gradle-memory-budget
+        uses: ./.github/actions/gradle-memory-budget
         with:
           max-heap: '3g'
           workers-max: '2'

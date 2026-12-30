@@ -27,8 +27,23 @@
     <property name="current_datetime" value="NOW()"/>
     <property name="uuid" value="uuid()" context="mysql"/>
     <property name="uuid" value="uuid_generate_v4()" context="postgresql"/>
+    <include file="tenant-store/guard.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant-store/aggregated/mysql/ddl.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant-store/aggregated/postgresql/ddl.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant-store/aggregated/mysql/dml.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant-store/aggregated/postgresql/dml.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant-store/aggregated/default-tenant.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant-store/aggregated/mysql/fk.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant-store/aggregated/postgresql/fk.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
     <include file="tenant-store/initial-switch-changelog-tenant-store.xml" relativeToChangelogFile="true" context="tenant_store_db AND initial_switch"/>
     <include file="tenant-store/changelog-tenant-store.xml" relativeToChangelogFile="true" context="tenant_store_db AND !initial_switch"/>
+    <include file="tenant/guard.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
+    <include file="tenant/aggregated/mysql/ddl.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
+    <include file="tenant/aggregated/postgresql/ddl.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
+    <include file="tenant/aggregated/mysql/dml.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
+    <include file="tenant/aggregated/postgresql/dml.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
+    <include file="tenant/aggregated/mysql/fk.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
+    <include file="tenant/aggregated/postgresql/fk.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
     <include file="tenant/initial-switch-changelog-tenant.xml" relativeToChangelogFile="true" context="tenant_db AND initial_switch"/>
     <include file="tenant/changelog-tenant.xml" relativeToChangelogFile="true" context="tenant_db AND !initial_switch"/>
     <!-- Add new module to the end of this modules list (to keep the existing auto-increment identifiers) -->
